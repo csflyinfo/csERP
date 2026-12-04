@@ -98,7 +98,7 @@ public class SalesMoveDetailDefinition implements ReportDefinition {
     public Plan build(ReportQueryRequest req) {
         Plan plan = new Plan();
         var viewScope = dataScope.target()
-                .warehouse("v.warehouse").customer("v.customer_name").salesman("v.salesman")
+                .warehouse("v.warehouse").customer("v.customer_name").salesman("v.salesman", "v.salesman_code")
                 .goodsColumn("v.goods_code")
                 .build();
         if (viewScope.isDenyAll()) return plan.denyAll();
@@ -260,8 +260,8 @@ public class SalesMoveDetailDefinition implements ReportDefinition {
                     groupBy.append("v.customer_code, ");
                 }
                 case "salesman" -> {
-                    dims.append("       v.salesman AS salesman,\n");
-                    groupBy.append("v.salesman, ");
+                    dims.append("       MAX(v.salesman) AS salesman,\n");
+                    groupBy.append("v.salesman_code, ");
                 }
                 case "territory" -> {
                     dims.append("       v.territory AS territory,\n");
@@ -374,9 +374,9 @@ public class SalesMoveDetailDefinition implements ReportDefinition {
 
         // 数据范围按「分支 × 计数/取页」拆：头级客户/业务员，行级仓库/商品。任一 deny 即全 deny。
         var scopeSH = dataScope.target().customer("h.customer_name")
-                .salesman("COALESCE(so.salesman, '')").build();
+                .salesman("COALESCE(sown.salesman, '')", "COALESCE(sown.salesman_code, '')").build();
         var scopeRH = dataScope.target().customer("h.customer_name")
-                .salesman("COALESCE(so.salesman, dp.default_owner, '')").build();
+                .salesman("COALESCE(rown.salesman, '')", "COALESCE(rown.salesman_code, '')").build();
         var scopeSL0 = dataScope.target().warehouse("h.warehouse")
                 .goodsColumn("d.goods_code").build();
         var scopeRL0 = dataScope.target().warehouse("h.warehouse")
@@ -457,7 +457,8 @@ public class SalesMoveDetailDefinition implements ReportDefinition {
         sb.append("         h.source_outbound_no AS source_outbound_no,\n");
         sb.append("         COALESCE(h.customer_code, '') AS customer_code,\n");
         sb.append("         h.customer_name AS customer_name,\n");
-        sb.append("         COALESCE(so.salesman, '') AS salesman,\n");
+        sb.append("         COALESCE(sown.salesman, '') AS salesman,\n");
+        sb.append("         COALESCE(sown.salesman_code, '') AS salesman_code,\n");
         sb.append("         COALESCE(NULLIF(h.sign_user, ''),\n");
         sb.append("           (SELECT de.employee_name FROM tms_dispatch td\n");
         sb.append("             JOIN base_employee de ON de.employee_id = td.driver_id\n");
@@ -474,7 +475,7 @@ public class SalesMoveDetailDefinition implements ReportDefinition {
         lScope.appendTo(sb, args);
         sb.append("          ) AS line_cnt\n");
         sb.append("  FROM sales_receipt h\n");
-        sb.append("  LEFT JOIN sales_order so ON so.order_no = h.source_order_no\n");
+        sb.append("  LEFT JOIN v_rpt_sales_receipt_owner sown ON sown.receipt_no = h.receipt_no\n");
         sb.append("  LEFT JOIN sales_outbound ob ON ob.outbound_no = h.source_outbound_no\n");
         sb.append("  WHERE h.status = 'APPROVED'\n");
         sb.append("    AND h.sign_status IN ('已签收', '部分拒收')\n");
@@ -484,7 +485,7 @@ public class SalesMoveDetailDefinition implements ReportDefinition {
         args.add(req.range().endDate());
         appendHeaderPreds(req, sb, args, "h.receipt_no", "h.source_order_no",
                 "COALESCE(h.customer_code, '')", "h.customer_name",
-                "COALESCE(so.salesman, '')",
+                "COALESCE(sown.salesman, '')",
                 "COALESCE(NULLIF(h.sign_user, ''), h.driver, '')",
                 "COALESCE(ob.territory, '')", "COALESCE(ob.route_line, '')",
                 "h.warehouse", "h.biz_type");
@@ -504,7 +505,8 @@ public class SalesMoveDetailDefinition implements ReportDefinition {
         sb.append("         CAST(NULL AS VARCHAR(50)) AS source_outbound_no,\n");
         sb.append("         COALESCE(h.customer_code, '') AS customer_code,\n");
         sb.append("         h.customer_name AS customer_name,\n");
-        sb.append("         COALESCE(so.salesman, dp.default_owner, '') AS salesman,\n");
+        sb.append("         COALESCE(rown.salesman, '') AS salesman,\n");
+        sb.append("         COALESCE(rown.salesman_code, '') AS salesman_code,\n");
         sb.append("         COALESCE(ra.driver_name, '') AS driver,\n");
         sb.append("         COALESCE(ob.territory, '') AS territory,\n");
         sb.append("         COALESCE(ob.route_line, '') AS route_line,\n");
@@ -517,18 +519,16 @@ public class SalesMoveDetailDefinition implements ReportDefinition {
         lScope.appendTo(sb, args);
         sb.append("          ) AS line_cnt\n");
         sb.append("  FROM sales_return_inbound h\n");
+        sb.append("  LEFT JOIN v_rpt_sales_return_owner rown ON rown.inbound_id = h.inbound_id\n");
         sb.append("  LEFT JOIN sales_return_apply ra ON ra.apply_no = h.source_apply_no\n");
         sb.append("  LEFT JOIN sales_outbound ob ON ob.outbound_no = ra.source_outbound_no\n");
-        sb.append("  LEFT JOIN sales_order so ON so.order_no = ob.source_order\n");
-        sb.append("  LEFT JOIN rpt_dim_partner dp ON dp.partner_type = 'CUSTOMER'\n");
-        sb.append("         AND dp.partner_code = h.customer_code\n");
         sb.append("  WHERE h.status = 'APPROVED' AND h.stock_updated = TRUE\n");
         sb.append("    AND h.bill_date BETWEEN ? AND ?\n");
         args.add(req.range().startDate());
         args.add(req.range().endDate());
         appendHeaderPreds(req, sb, args, "h.inbound_no", "h.source_apply_no",
                 "COALESCE(h.customer_code, '')", "h.customer_name",
-                "COALESCE(so.salesman, dp.default_owner, '')",
+                "COALESCE(rown.salesman, '')",
                 "COALESCE(ra.driver_name, '')",
                 "COALESCE(ob.territory, '')", "COALESCE(ob.route_line, '')",
                 "h.warehouse", "'NORMAL'");

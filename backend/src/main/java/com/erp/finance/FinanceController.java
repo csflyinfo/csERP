@@ -5,6 +5,7 @@ import com.erp.common.api.GenericResult;
 import com.erp.common.api.PageRequest;
 import com.erp.common.api.PageResult;
 import com.erp.common.util.BillNoGenerator;
+import com.erp.sales.SalesOwnershipResolver;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotEmpty;
@@ -48,6 +49,7 @@ public class FinanceController {
     private final com.erp.finance.account.AdvanceWriteoffService advanceWriteoffService;
     private final com.erp.finance.account.SupplierAccountService supplierAccountService;
     private final com.erp.finance.account.PrepayWriteoffService prepayWriteoffService;
+    private final ArSettlementLockService settlementLocks;
 
     public FinanceController(JdbcTemplate jdbcTemplate, BillNoGenerator billNoGen,
                              com.erp.system.OperationLogService opLog,
@@ -58,7 +60,8 @@ public class FinanceController {
                              com.erp.finance.account.CustomerAccountService customerAccountService,
                              com.erp.finance.account.AdvanceWriteoffService advanceWriteoffService,
                              com.erp.finance.account.SupplierAccountService supplierAccountService,
-                             com.erp.finance.account.PrepayWriteoffService prepayWriteoffService) {
+                             com.erp.finance.account.PrepayWriteoffService prepayWriteoffService,
+                             ArSettlementLockService settlementLocks) {
         this.jdbcTemplate = jdbcTemplate;
         this.billNoGen = billNoGen;
         this.opLog = opLog;
@@ -70,6 +73,7 @@ public class FinanceController {
         this.advanceWriteoffService = advanceWriteoffService;
         this.supplierAccountService = supplierAccountService;
         this.prepayWriteoffService = prepayWriteoffService;
+        this.settlementLocks = settlementLocks;
     }
 
     /** 收款单收款类型归一：空=SETTLE；非法值中文报错；预收类只允许客户往来。 */
@@ -92,6 +96,15 @@ public class FinanceController {
         if (com.erp.finance.account.CustomerAccountConst.RECEIPT_ADVANCE.equals(t)) return "预收收款";
         if (com.erp.finance.account.CustomerAccountConst.RECEIPT_ADVANCE_REFUND.equals(t)) return "预收退款";
         return "应收结算";
+    }
+
+    /** APP 收款必须走交账/到账确认受控通道，所有后台手工处理入口统一封堵。 */
+    private static void assertManualReceiptAllowed(Map<String, Object> receipt) {
+        if (!"SALES_APP".equals(str(receipt.get("businessSource")))) return;
+        String receiptNo = str(receipt.get("receiptNo"));
+        String appStatus = str(receipt.get("salesAppStatus"));
+        throw new IllegalArgumentException("业务员端收款单 " + receiptNo + "（" + appStatus + "）"
+                + "须通过现金交账或到账确认流程处理，不能后台手工审核、修改、删除、反审核或核销");
     }
 
     /**
@@ -229,13 +242,13 @@ public class FinanceController {
         Map<String, Object> filters = request.filters() == null ? Map.of() : request.filters();
         // 数据范围（PRD-28 §5.3）：客户 + 业务员（应收表无仓库/建档人列）
         var scope = dataScope.target()
-                .customer("a.customer").salesman("COALESCE(c.salesman, a.salesman)")
+                .customer("a.customer").salesman("a.salesman", "a.salesman_code")
                 .build();
         // 投影必须带 c.customer_code：SQL 按客户编码过滤命中后，PageResult.of 还会用过滤值
         // 对行文本做内存兜底匹配，缺了编码列会把按编码搜索的结果全部二次过滤掉。
         StringBuilder sql = new StringBuilder("""
                 SELECT a.ar_no, a.customer, c.customer_code AS customer_code,
-                       COALESCE(c.salesman, a.salesman) AS salesman,
+                       a.salesman, a.salesman_code,
                        a.source_bill, a.ar_amount, a.received_amount, a.unreceived_amount,
                        a.due_date, a.overdue_days, a.invoice_status, a.reconcile_status, a.created_at,
                        CASE a.status WHEN 'VERIFIED' THEN '已核销' ELSE '未核销' END status
@@ -301,6 +314,7 @@ public class FinanceController {
             if (!(item instanceof Map<?, ?> m)) continue;
             List<Map<String, Object>> ars = queryCamel("SELECT * FROM fin_ar WHERE ar_no = ?", str(m.get("arNo")));
             if (ars.isEmpty()) continue;
+            settlementLocks.assertNormal(str(m.get("arNo")));
             Map<String, Object> ar = ars.get(0);
             byCustomer.computeIfAbsent(str(ar.get("customer")), k -> new java.util.ArrayList<>()).add(ar);
         }
@@ -369,6 +383,9 @@ public class FinanceController {
                 throw new IllegalArgumentException("预收金额超出本次可核销的应收金额，剩余 " + advRemain + " 元");
             }
 
+            // 归属沿本次实际结算的 AR 快照；跨人员必须分单，不能任取第一张 AR。
+            SalesOwnershipResolver.Ownership ownership = SalesOwnershipResolver.fromSources(
+                    jdbcTemplate, targetRows, "应收单");
             // 始终生成收款单（即便全额预收，金额为 0）：作为结算凭证与反审核入口，
             // 自动 XH 单 source_bill_no 挂 SK 单号，反审核收款单即级联反核销预收
             String receiptNo = billNoGen.nextNo("SK", "fin_receipt_bill", "receipt_no");
@@ -377,9 +394,10 @@ public class FinanceController {
             String firstAcct = "默认账户";
             if (acctsRaw instanceof List<?> al2 && !al2.isEmpty() && al2.get(0) instanceof Map<?,?> am2) firstAcct = str(am2.get("fundAccount"));
             jdbcTemplate.update("""
-                        INSERT INTO fin_receipt_bill(receipt_id,receipt_no,receipt_date,status,counterparty_type,counterparty_code,counterparty_name,object_name,total_amount,verified_amount,fund_account,amount,business_source,handler,related_bill_no,summary,creator_name,create_time,auditor_name,audit_time)
-                        VALUES(?,?,?,'APPROVED','CUSTOMER',?,?,?,?,?,?,?,'AR_SETTLE',?,'',?,?,?,?,?)""",
-                    receiptId,receiptNo,settleDate,custName,custName,custName,cashTotal,cashTotal,firstAcct,cashTotal,handler,summary,op,java.sql.Timestamp.valueOf(now),op,java.sql.Timestamp.valueOf(now));
+                        INSERT INTO fin_receipt_bill(receipt_id,receipt_no,receipt_date,status,counterparty_type,counterparty_code,counterparty_name,object_name,total_amount,verified_amount,fund_account,amount,business_source,handler,related_bill_no,summary,creator_name,create_time,auditor_name,audit_time,salesman,salesman_code)
+                        VALUES(?,?,?,'APPROVED','CUSTOMER',?,?,?,?,?,?,?,'AR_SETTLE',?,'',?,?,?,?,?,?,?)""",
+                    receiptId,receiptNo,settleDate,custName,custName,custName,cashTotal,cashTotal,firstAcct,cashTotal,handler,summary,op,java.sql.Timestamp.valueOf(now),op,java.sql.Timestamp.valueOf(now),
+                    nullIfBlank(ownership.name()), nullIfBlank(ownership.code()));
             // 核销 AR：现金部分本端点 fin_ar + 核销记录 + 在线流水；
             // 预收部分汇总到自动 XH 单（XH 审核自行更新预收行的 fin_ar 真值，这里不能重复加）
             String customerCode = customerAccountService.resolveArCustomerCode(targetRows.get(0));
@@ -930,12 +948,39 @@ public class FinanceController {
             // 无收/付账户 → 生成往来 AR/AP
             writeCounterpartyLedger(cpType, cpCode, cpName, "IN".equals(direction) ? "IN" : "OUT",
                     total.abs(), expenseNo, "EXPENSE", BigDecimal.ZERO, "费用单生成往来");
+            if ("CUSTOMER".equals(cpType) && "IN".equals(direction)) {
+                createCustomerExpenseAr(expenseNo, expenseDate, cpCode, cpName, absAmt);
+            }
         }
         // 总账钩子：费用支出 → EXPENSE 事件；收入方向 → OTHER_INCOME 事件
         glHooks.onExpenseAudited(expenseNo);
         finLog(com.erp.system.OperationModule.FIN_EXPENSE, com.erp.system.OperationAction.AUDIT,
                 com.erp.system.KeyFields.BIZ_FIN_EXPENSE, expenseNo, "审核费用单 " + expenseNo);
         return ApiResponse.ok(GenericResult.row("expenseNo", expenseNo, "status", "APPROVED"));
+    }
+
+    /** FIN-EXP-001：客户费用收入且无资金账户时，审核生成应收及 AR_EXPENSE 形成流水。 */
+    private void createCustomerExpenseAr(String expenseNo, java.sql.Date expenseDate, String customerCode,
+                                         String customerName, BigDecimal amount) {
+        List<String> existing = jdbcTemplate.queryForList(
+                "SELECT ar_no FROM fin_ar WHERE source_bill=?", String.class, expenseNo);
+        if (!existing.isEmpty()) {
+            customerAccountService.postArForming(existing.get(0));
+            return;
+        }
+        List<Map<String, Object>> ownershipSources = queryCamel(
+                "SELECT salesman, salesman_code FROM base_customer WHERE customer_code=? OR customer_name=?",
+                customerCode, customerName);
+        SalesOwnershipResolver.Ownership ownership = SalesOwnershipResolver.fromSources(
+                jdbcTemplate, ownershipSources, "客户档案");
+        String arId = "AR" + UUID.randomUUID().toString().replace("-", "").substring(0, 12).toUpperCase();
+        String arNo = billNoGen.nextNo("AR", "fin_ar", "ar_no");
+        jdbcTemplate.update("INSERT INTO fin_ar(ar_id,ar_no,source_bill,customer,salesman,salesman_code,"
+                        + "ar_amount,received_amount,unreceived_amount,due_date,overdue_days,invoice_status,status) "
+                        + "VALUES(?,?,?,?,?,?,?,0,?,?,0,'未开票','UNVERIFIED')",
+                arId, arNo, expenseNo, customerName, nullIfBlank(ownership.name()), nullIfBlank(ownership.code()),
+                amount, amount, java.sql.Date.valueOf(expenseDate.toLocalDate().plusDays(30)));
+        customerAccountService.postArForming(arNo);
     }
 
     private void insertExpenseDetails(String expenseId, Map<String, Object> body) {
@@ -983,6 +1028,7 @@ public class FinanceController {
 
         Map<String, Object> ar = rows.get(0);
         assertCpVisible("CUSTOMER", String.valueOf(ar.get("CUSTOMER")));
+        settlementLocks.assertNormal(String.valueOf(ar.get("AR_NO")));
         BigDecimal arAmount = toBigDecimal(ar.get("AR_AMOUNT"));
         BigDecimal receivedAmount = toBigDecimal(ar.get("RECEIVED_AMOUNT"));
         BigDecimal unreceivedAmount = toBigDecimal(ar.get("UNRECEIVED_AMOUNT"));
@@ -1081,6 +1127,7 @@ public class FinanceController {
                        r.counterparty_type, r.counterparty_code, r.counterparty_name,
                        r.total_amount, r.verified_amount, r.handler,
                        r.business_source, r.related_bill_no, r.summary, r.receipt_type,
+                       r.sales_app_status, r.payment_method,
                        r.creator_name, r.create_time, r.auditor_name, r.audit_time
                 FROM fin_receipt_bill r
                 WHERE 1=1
@@ -1159,6 +1206,27 @@ public class FinanceController {
         return ApiResponse.ok(PageResult.of(rows, request));
     }
 
+    /** 新菜单只授予 fin.sales_receipt.view 时也可查询，但始终限定 SALES_APP 来源。 */
+    @RequirePerm(value = "fin.sales_receipt.view", name = "查看")
+    @PostMapping("/sales-app-receipt/page")
+    public ApiResponse<PageResult<Map<String, Object>>> salesAppReceiptPage(@RequestBody PageRequest request) {
+        Map<String, Object> filters = new LinkedHashMap<>(
+                request.filters() == null ? Map.of() : request.filters());
+        filters.put("businessSource", "SALES_APP");
+        return receiptPage(new PageRequest(request.pageNo(), request.pageSize(),
+                request.sortField(), request.sortOrder(), filters));
+    }
+
+    @RequirePerm(value = "fin.sales_receipt.view", name = "查看")
+    @PostMapping("/sales-app-receipt/detail")
+    public ApiResponse<Map<String, Object>> salesAppReceiptDetail(@RequestBody Map<String, Object> body) {
+        ApiResponse<Map<String, Object>> result = receiptDetail(body);
+        if (result.data() != null && !"SALES_APP".equals(str(result.data().get("businessSource")))) {
+            throw new com.erp.common.security.PermissionDeniedException("只能查看业务员端收款单");
+        }
+        return result;
+    }
+
     /** 查询往来单位的未结算单据（供核销弹窗选择） */
     /** 查询往来单位的未结算单据（核销弹窗数据源） */
     @RequirePerm(value = "fin.receipt_verify.view", name = "查看")
@@ -1225,6 +1293,7 @@ public class FinanceController {
         List<Map<String, Object>> heads = queryCamel("SELECT * FROM fin_receipt_bill WHERE receipt_id = ?", receiptId);
         if (heads.isEmpty()) return ApiResponse.fail("404", "收款单不存在");
         Map<String, Object> r = heads.get(0);
+        assertManualReceiptAllowed(r);
         if (!"APPROVED".equals(str(r.get("status")))) return ApiResponse.fail("400", "仅已审核单据可核销");
         assertHeadCpVisible(r);
         String receiptNo = str(r.get("receiptNo"));
@@ -1248,6 +1317,7 @@ public class FinanceController {
             if ("AR".equals(billType)) {
                 List<Map<String, Object>> ars = queryCamel("SELECT * FROM fin_ar WHERE ar_no = ?", billNo);
                 if (ars.isEmpty()) continue;
+                settlementLocks.assertNormal(billNo);
                 Map<String, Object> ar = ars.get(0);
                 assertCpVisible("CUSTOMER", str(ar.get("customer")));
                 BigDecimal newReceived = toBd(ar.get("receivedAmount")).add(amt);
@@ -1275,6 +1345,7 @@ public class FinanceController {
         BigDecimal curVerified = toBd(r.get("verifiedAmount"));
         jdbcTemplate.update("UPDATE fin_receipt_bill SET verified_amount = ? WHERE receipt_id = ?",
                 curVerified.add(totalVerified), receiptId);
+        syncReceiptOwnershipFromReconcile(receiptNo);
         finLog(com.erp.system.OperationModule.FIN_RECEIPT, com.erp.system.OperationAction.WRITE_OFF,
                 com.erp.system.KeyFields.BIZ_FIN_RECEIPT, receiptNo, "核销应收 " + receiptNo);
         java.util.Map<String, Object> recResp = new java.util.LinkedHashMap<>();
@@ -1372,6 +1443,7 @@ public class FinanceController {
             if ("AR".equals(billType)) {
                 List<Map<String, Object>> ars = queryCamel("SELECT * FROM fin_ar WHERE ar_no = ?", billNo);
                 if (ars.isEmpty()) continue;
+                settlementLocks.assertNormal(billNo);
                 Map<String, Object> ar = ars.get(0);
                 assertCpVisible("CUSTOMER", str(ar.get("customer")));
                 BigDecimal newReceived = toBd(ar.get("receivedAmount")).add(amt);
@@ -1443,6 +1515,7 @@ public class FinanceController {
 
     /** 单条审核逻辑（供 batch-audit 与单条 audit 共用） */
     private void auditSingleReceipt(Map<String, Object> r) {
+        assertManualReceiptAllowed(r);
         String id = str(r.get("receiptId"));
         LocalDateTime now = LocalDateTime.now();
         String auditor = currentUser();
@@ -1493,11 +1566,13 @@ public class FinanceController {
 
     @RequirePerm(value = "fin.receipt.edit", name = "修改")
     @PostMapping("/receipt/update")
+    @Transactional
     public ApiResponse<Boolean> updateReceipt(@RequestBody Map<String, Object> body) {
         String id = str(body.get("receiptId"));
         List<Map<String, Object>> exist = queryCamel(
-                "SELECT status, receipt_no, counterparty_type, counterparty_name FROM fin_receipt_bill WHERE receipt_id = ?", id);
+                "SELECT status, business_source, sales_app_status, receipt_no, counterparty_type, counterparty_name FROM fin_receipt_bill WHERE receipt_id = ?", id);
         if (exist.isEmpty()) return ApiResponse.fail("404", "收款单不存在");
+        assertManualReceiptAllowed(exist.get(0));
         String st = str(exist.get(0).get("status"));
         if (!"PENDING".equals(st)) return ApiResponse.fail("400", "仅待审核单据可编辑");
         // PRD-28：旧往来单位与改后往来单位都须在数据范围内
@@ -1526,11 +1601,13 @@ public class FinanceController {
 
     @RequirePerm(value = "fin.receipt.delete", name = "删除")
     @PostMapping("/receipt/delete")
+    @Transactional
     public ApiResponse<Boolean> deleteReceipt(@RequestBody Map<String, Object> body) {
         String id = str(body.get("receiptId"));
         List<Map<String, Object>> exist = queryCamel(
-                "SELECT status, business_source, receipt_no, counterparty_type, counterparty_name FROM fin_receipt_bill WHERE receipt_id = ?", id);
+                "SELECT status, business_source, sales_app_status, receipt_no, counterparty_type, counterparty_name FROM fin_receipt_bill WHERE receipt_id = ?", id);
         if (exist.isEmpty()) return ApiResponse.fail("404", "收款单不存在");
+        assertManualReceiptAllowed(exist.get(0));
         if (!"PENDING".equals(str(exist.get(0).get("status"))))
             return ApiResponse.fail("400", "仅待审核单据可删除");
         assertHeadCpVisible(exist.get(0));
@@ -1573,6 +1650,7 @@ public class FinanceController {
      * </ul>
      */
     private void doAuditReceipt(Map<String, Object> r) {
+        assertManualReceiptAllowed(r);
         String id = str(r.get("receiptId"));
         LocalDateTime now = LocalDateTime.now();
         String auditor = currentUser();
@@ -1654,6 +1732,7 @@ public class FinanceController {
             BigDecimal verified = total.subtract(remaining);
             jdbcTemplate.update("UPDATE fin_receipt_bill SET verified_amount = ? WHERE receipt_id = ?",
                     verified, id);
+            syncReceiptOwnershipFromReconcile(receiptNo);
 
             // 2. 写资金流水 + 更新账户余额（按明细行逐条；流水归属日 = 记账日期，v1.3）
             java.util.Set<String> touchedFundAccounts = new java.util.LinkedHashSet<>();
@@ -1712,6 +1791,7 @@ public class FinanceController {
                 "SELECT * FROM fin_receipt_bill WHERE receipt_id = ?", id);
         if (heads.isEmpty()) return ApiResponse.fail("404", "收款单不存在");
         Map<String, Object> r = heads.get(0);
+        assertManualReceiptAllowed(r);
         if (!"APPROVED".equals(str(r.get("status"))))
             return ApiResponse.fail("400", "仅已审核单据可取消审核");
         assertHeadCpVisible(r);
@@ -1943,6 +2023,7 @@ public class FinanceController {
                 "SELECT * FROM fin_receipt_bill WHERE receipt_id = ?", receiptId);
         if (heads.isEmpty()) throw new IllegalStateException("收款单不存在：" + receiptId);
         Map<String, Object> r = heads.get(0);
+        assertManualReceiptAllowed(r);
         String receiptNo = str(r.get("receiptNo"));
         if (!"PENDING".equals(str(r.get("status")))) {
             // 幂等：交账单重复审核、或财务已手工审核过该收款单时直接跳过，不重复入账
@@ -1983,6 +2064,7 @@ public class FinanceController {
                 List<Map<String, Object>> rows = queryCamel(
                         "SELECT * FROM fin_ar WHERE ar_no = ?", arNo);
                 if (rows.isEmpty()) continue;
+                settlementLocks.assertOwnedByOrNormal(arNo, receiptNo);
                 Map<String, Object> ar = rows.get(0);
                 BigDecimal unreceived = toBd(ar.get("unreceivedAmount"));
                 if (unreceived.signum() <= 0) continue;
@@ -2005,6 +2087,7 @@ public class FinanceController {
             remaining = reconcileAndRecord(receiptNo, receiptDate, cpType, cpCode, cpName,
                     remaining, summary, "司机交账审核自动核销");
         }
+        syncReceiptOwnershipFromReconcile(receiptNo);
 
         // 3. 资金入账：按收款明细逐个账户写流水并推余额（归属日 = 记账日期，v1.3）
         List<Map<String, Object>> details = queryCamel(
@@ -2100,6 +2183,11 @@ public class FinanceController {
                         + "ORDER BY d.sort_order LIMIT 1",
                 String.class, settleReceiptNo == null ? "" : settleReceiptNo);
         String fundAcct = accts.isEmpty() || accts.get(0) == null ? "" : accts.get(0);
+        List<Map<String, Object>> settleReceipt = queryCamel(
+                "SELECT salesman, salesman_code FROM fin_receipt_bill WHERE receipt_no = ?",
+                settleReceiptNo == null ? "" : settleReceiptNo);
+        SalesOwnershipResolver.Ownership ownership = SalesOwnershipResolver.fromSources(
+                jdbcTemplate, settleReceipt, "结算收款单");
 
         String advId = TmsUtil.uuid("SK");
         jdbcTemplate.update("""
@@ -2108,14 +2196,16 @@ public class FinanceController {
                     handler, related_bill_no, summary, business_source, receipt_type,
                     total_amount, verified_amount,
                     object_name, fund_account, amount,
-                    auditor_name, audit_time, creator_name, create_time)
+                    auditor_name, audit_time, creator_name, create_time,
+                    salesman, salesman_code)
                 VALUES (?, ?, ?, 'APPROVED', 'CUSTOMER', ?, ?, ?, ?, ?, ?, 'ADVANCE', ?, 0,
-                    ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, CURRENT_TIMESTAMP)
+                    ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, CURRENT_TIMESTAMP, ?, ?)
                 """, advId, advNo, java.sql.Date.valueOf(today),
                 customerCode, customerName, auditor, settleNo, summary,
                 com.erp.finance.account.CustomerAccountConst.SOURCE_DRIVER_OVERPAY_ADV,
                 overpayAmount, customerName, fundAcct, overpayAmount,
-                auditor, "门店结算自动单 " + settleNo);
+                auditor, "门店结算自动单 " + settleNo,
+                nullIfBlank(ownership.name()), nullIfBlank(ownership.code()));
         jdbcTemplate.update("""
                 INSERT INTO fin_receipt_detail(detail_id, receipt_id, fund_account, amount, remark, sort_order)
                 VALUES (?, ?, ?, ?, ?, 1)
@@ -2631,6 +2721,10 @@ public class FinanceController {
     /** null-safe string */
     private static String str(Object v) { return v == null ? "" : String.valueOf(v); }
 
+    private static String nullIfBlank(String value) {
+        return value == null || value.isBlank() ? null : value;
+    }
+
     /** null-safe BigDecimal */
     private BigDecimal toBd(Object v) {
         if (v == null) return BigDecimal.ZERO;
@@ -2935,6 +3029,7 @@ public class FinanceController {
                 if (unreceived.signum() <= 0) continue;
                 BigDecimal recAmt = toBd(d.get("reconcileAmount")).min(unreceived);
                 if (recAmt.signum() <= 0) continue;
+                settlementLocks.assertNormal(arNo);
                 planMeta.put(arNo, new Object[]{stmtNo, recAmt, BigDecimal.ZERO, BigDecimal.ZERO});
                 planRows.add(ar);
             }
@@ -2955,6 +3050,9 @@ public class FinanceController {
             throw new IllegalArgumentException("预收金额超出本次可核销的应收金额，剩余 " + advRemain + " 元");
         }
 
+        // 归属沿对账单实际包含的 AR，不允许跨人员合并成一张收款单。
+        SalesOwnershipResolver.Ownership ownership = SalesOwnershipResolver.fromSources(
+                jdbcTemplate, planRows, "应收单");
         // 始终生成收款单（即便全额预收，金额为 0）：结算凭证 + 反审核入口，
         // related_bill_no 带对账单号，自动 XH 单按对账单号挂接，反审核收款单即级联反核销
         String stmtNos = statements.stream().map(h -> str(h.get("statementNo")))
@@ -2964,8 +3062,9 @@ public class FinanceController {
         String receiptId = "SK"+UUID.randomUUID().toString().replace("-","").substring(0,12).toUpperCase();
         String firstAcct = "";
         if (acctsRaw instanceof List<?> al && !al.isEmpty() && al.get(0) instanceof Map<?,?> am) firstAcct = str(am.get("fundAccount"));
-        jdbcTemplate.update("INSERT INTO fin_receipt_bill(receipt_id,receipt_no,receipt_date,status,counterparty_type,counterparty_code,counterparty_name,object_name,total_amount,verified_amount,fund_account,amount,business_source,handler,related_bill_no,summary,creator_name,create_time,auditor_name,audit_time) VALUES(?,?,?,'APPROVED','CUSTOMER',?,?,?,?,?,?,?,'CUSTOMER_STATEMENT',?,?,?,?,?,?,?)",
-                receiptId,receiptNo,settleDateSql, firstCust,firstCust,firstCust,cashNet,cashNet,firstAcct,cashNet,handler,relatedBills,remark,op,java.sql.Timestamp.valueOf(now),op,java.sql.Timestamp.valueOf(now));
+        jdbcTemplate.update("INSERT INTO fin_receipt_bill(receipt_id,receipt_no,receipt_date,status,counterparty_type,counterparty_code,counterparty_name,object_name,total_amount,verified_amount,fund_account,amount,business_source,handler,related_bill_no,summary,creator_name,create_time,auditor_name,audit_time,salesman,salesman_code) VALUES(?,?,?,'APPROVED','CUSTOMER',?,?,?,?,?,?,?,'CUSTOMER_STATEMENT',?,?,?,?,?,?,?,?,?)",
+                receiptId,receiptNo,settleDateSql, firstCust,firstCust,firstCust,cashNet,cashNet,firstAcct,cashNet,handler,relatedBills,remark,op,java.sql.Timestamp.valueOf(now),op,java.sql.Timestamp.valueOf(now),
+                nullIfBlank(ownership.name()),nullIfBlank(ownership.code()));
 
         // 写收款单明细（资金账户行）
         if (acctsRaw instanceof List<?> al) {
@@ -3542,6 +3641,8 @@ public class FinanceController {
             if (unreceived.signum() <= 0) continue;
             BigDecimal actual = remain.min(unreceived);
             String arNo = str(ar.get("arNo"));
+            // 普通收款审核和受控通道的 FIFO 兜底都不得核到他人已锁应收。
+            settlementLocks.assertNormal(arNo);
             BigDecimal newReceived = toBd(ar.get("receivedAmount")).add(actual);
             BigDecimal newUnreceived = toBd(ar.get("arAmount")).subtract(newReceived);
             String newStatus = newUnreceived.compareTo(BigDecimal.ZERO) <= 0 ? "VERIFIED" : "UNVERIFIED";
@@ -3579,6 +3680,21 @@ public class FinanceController {
             remain = remain.subtract(actual);
         }
         return remain;
+    }
+
+    /** 后台手工收款在实际核销后沿 AR 快照补归属；无销售来源时不伪造人员。 */
+    private void syncReceiptOwnershipFromReconcile(String receiptNo) {
+        List<Map<String, Object>> sources = queryCamel("""
+                SELECT DISTINCT a.salesman, a.salesman_code
+                FROM fin_reconcile_record rr
+                JOIN fin_ar a ON a.ar_no = rr.ar_no
+                WHERE rr.receipt_no = ?
+                """, receiptNo);
+        if (sources.isEmpty()) return;
+        SalesOwnershipResolver.Ownership ownership = SalesOwnershipResolver.fromSources(
+                jdbcTemplate, sources, "应收单");
+        jdbcTemplate.update("UPDATE fin_receipt_bill SET salesman=?, salesman_code=? WHERE receipt_no=?",
+                nullIfBlank(ownership.name()), nullIfBlank(ownership.code()), receiptNo);
     }
 
     private String writeReconcileRecord(String receiptNo, java.sql.Date receiptDate, String bizNo,

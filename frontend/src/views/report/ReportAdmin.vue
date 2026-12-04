@@ -35,6 +35,30 @@
     </div>
 
     <div class="admin-card">
+      <div class="admin-card-title">销售域 DWS + 维度表分区重算</div>
+      <p class="admin-desc">
+        V137 后的历史归属修复需要按业务日期分区重建销售 DWS 才会全部反映到实体汇总表。
+        单次最长 31 天并自动对账；含已封单日期的区间会被服务端硬拒，不能用本入口覆盖封单定版数据。
+        全量历史应分区逐段执行并逐段核对，本页面不会自动宣称历史重建已完成。
+      </p>
+      <div class="admin-form">
+        <div class="ff"><label>开始日期</label><input type="date" v-model="salesRecompute.startDate"></div>
+        <div class="ff"><label>截止日期</label><input type="date" v-model="salesRecompute.endDate"></div>
+        <button class="btn-primary" :disabled="busy.salesRecompute" @click="doSalesRecompute">
+          {{ busy.salesRecompute ? '重算中…' : '重算销售并对账' }}
+        </button>
+      </div>
+      <div v-if="salesRecomputeResult" class="admin-result">
+        <div :class="salesRecomputeResult.balanced ? 'ok-text' : 'warn-text'" style="font-weight:700;margin-bottom:6px;">
+          {{ salesRecomputeResult.balanced ? '✓ 对账平衡' : '✗ 对账不平，请检查后端日志' }}
+        </div>
+        <div>区间：{{ salesRecomputeResult.start }} ~ {{ salesRecomputeResult.end }}，重算分区行数：{{ salesRecomputeResult.recomputedRows }}</div>
+        <div class="kv">DWS 净额：{{ fmt2(salesRecomputeResult.dwsAmount) }} ｜ 实时明细净额：{{ fmt2(salesRecomputeResult.liveAmount) }} ｜ 差额：{{ fmt2(salesRecomputeResult.diffAmount) }}</div>
+        <div class="kv">DWS 净量：{{ fmt2(salesRecomputeResult.dwsQty) }} ｜ 实时明细净量：{{ fmt2(salesRecomputeResult.liveQty) }} ｜ 差额：{{ fmt2(salesRecomputeResult.diffQty) }}</div>
+      </div>
+    </div>
+
+    <div class="admin-card">
       <div class="admin-card-title">库存日快照重建</div>
       <p class="admin-desc">
         按指定日期重建库存日快照（用于库存类报表/趋势的日结底座，正常每日日结自动生成）。
@@ -53,12 +77,15 @@
         ✓ {{ snapshotResult.date }} 库存日快照已重建，写入 {{ snapshotResult.rows }} 行。
       </div>
     </div>
+
+    <OwnershipExceptionPanel />
   </div>
 </template>
 
 <script setup>
 import { reactive, ref } from 'vue'
-import { recomputePurchaseDws, rebuildStockSnapshot } from '@/api/report-center.js'
+import OwnershipExceptionPanel from '@/components/report/OwnershipExceptionPanel.vue'
+import { recomputePurchaseDws, recomputeSalesDws, rebuildStockSnapshot } from '@/api/report-center.js'
 
 function localDate(d) {
   const p = n => String(n).padStart(2, '0')
@@ -69,9 +96,11 @@ const twoDaysAgo = new Date(today.getTime() - 2 * 86400000)
 const yesterday = new Date(today.getTime() - 86400000)
 
 const recompute = reactive({ startDate: localDate(twoDaysAgo), endDate: localDate(today) })
+const salesRecompute = reactive({ startDate: localDate(twoDaysAgo), endDate: localDate(today) })
 const snapshot = reactive({ date: localDate(yesterday) })
-const busy = reactive({ recompute: false, snapshot: false })
+const busy = reactive({ recompute: false, salesRecompute: false, snapshot: false })
 const recomputeResult = ref(null)
+const salesRecomputeResult = ref(null)
 const snapshotResult = ref(null)
 
 function fmt2(v) {
@@ -92,6 +121,22 @@ async function doRecompute() {
     alert('重算失败：' + (e.message || '未知错误'))
   } finally {
     busy.recompute = false
+  }
+}
+
+async function doSalesRecompute() {
+  if (!salesRecompute.startDate || !salesRecompute.endDate) { alert('请选择起止日期'); return }
+  busy.salesRecompute = true
+  salesRecomputeResult.value = null
+  try {
+    salesRecomputeResult.value = await recomputeSalesDws({
+      startDate: salesRecompute.startDate,
+      endDate: salesRecompute.endDate,
+    })
+  } catch (e) {
+    alert('销售 DWS 重算失败：' + (e.message || '未知错误'))
+  } finally {
+    busy.salesRecompute = false
   }
 }
 

@@ -3,6 +3,7 @@ package com.erp.common.config;
 import com.erp.common.security.DriverAppGuardInterceptor;
 import com.erp.common.security.PdaAppGuardInterceptor;
 import com.erp.common.security.RequirePermInterceptor;
+import com.erp.common.security.SalesAppGuardInterceptor;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.web.servlet.config.annotation.CorsRegistry;
@@ -18,6 +19,7 @@ public class WebConfig implements WebMvcConfigurer {
     private final RequirePermInterceptor requirePermInterceptor;
     private final PdaAppGuardInterceptor pdaAppGuardInterceptor;
     private final DriverAppGuardInterceptor driverAppGuardInterceptor;
+    private final SalesAppGuardInterceptor salesAppGuardInterceptor;
 
     @Value("${storage.type:local}")
     private String storageType;
@@ -30,10 +32,12 @@ public class WebConfig implements WebMvcConfigurer {
 
     public WebConfig(RequirePermInterceptor requirePermInterceptor,
                      PdaAppGuardInterceptor pdaAppGuardInterceptor,
-                     DriverAppGuardInterceptor driverAppGuardInterceptor) {
+                     DriverAppGuardInterceptor driverAppGuardInterceptor,
+                     SalesAppGuardInterceptor salesAppGuardInterceptor) {
         this.requirePermInterceptor = requirePermInterceptor;
         this.pdaAppGuardInterceptor = pdaAppGuardInterceptor;
         this.driverAppGuardInterceptor = driverAppGuardInterceptor;
+        this.salesAppGuardInterceptor = salesAppGuardInterceptor;
     }
 
     @Override
@@ -50,6 +54,10 @@ public class WebConfig implements WebMvcConfigurer {
                         // 这两个是【ERP 后台】给司机配置收款账户的管理端点（历史遗留落在 /app 前缀下，
                         // 当前无前端调用方），持 ERP 令牌访问，不能被司机端隔离拦截
                         "/tms/app/settle/driver-accounts/**");
+        // PRD-38：/sales/app/** 只接受业务员端令牌；切仓必须重新登录签发新 JWT
+        registry.addInterceptor(salesAppGuardInterceptor)
+                .addPathPatterns("/sales/app/**")
+                .excludePathPatterns(SalesAppGuardInterceptor.LOGIN_PATH);
         // PRD-28：Controller 方法/类上的 @RequirePerm 功能权限校验
         registry.addInterceptor(requirePermInterceptor).addPathPatterns("/**");
     }

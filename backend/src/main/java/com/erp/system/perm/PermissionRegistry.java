@@ -516,6 +516,7 @@ public class PermissionRegistry {
                 || path.equals("/tms/app/notification/register-token")
                 || path.equals("/tms/app/upload/image")
                 || path.equals("/wms/app/login")
+                || path.equals("/sales/app/login")
                 || path.startsWith("/operation-log/")
                 || path.startsWith("/error");
     }

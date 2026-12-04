@@ -136,7 +136,7 @@ public class CustomerImportController {
         String mobile = required(r, "mobile", "手机号");
         if (!MOBILE.matcher(mobile).matches()) throw new IllegalArgumentException("手机号格式不正确：" + mobile + "（须为 11 位大陆手机号）");
         String salesman = required(r, "salesman", "业务员");
-        if (!support.salesmanExists(salesman)) throw new IllegalArgumentException("业务员「" + salesman + "」不存在或非在职业务员，须先在人员信息中维护");
+        String salesmanCode = support.resolveSalesmanCode(salesman);
         String address = required(r, "shippingAddress", "收货地址");
 
         String channel = str(r.get("channelType"));
@@ -176,6 +176,7 @@ public class CustomerImportController {
         e.setTerritory(territory);
         e.setRouteLine(routeLine);
         e.setSalesman(salesman);
+        e.setSalesmanCode(salesmanCode);
         e.setCustomerLevel(level);
         e.setPriceGroupCode(priceGroup);
         e.setCreditLimit(creditLimit);
@@ -269,8 +270,8 @@ public class CustomerImportController {
         }
         if (notBlank(r, "salesman")) {
             String salesman = str(r.get("salesman"));
-            if (!support.salesmanExists(salesman)) throw new IllegalArgumentException("业务员「" + salesman + "」不存在或非在职业务员，须先在人员信息中维护");
             e.setSalesman(salesman);
+            e.setSalesmanCode(support.resolveSalesmanCode(salesman));
         }
         if (notBlank(r, "customerLevel")) {
             String level = str(r.get("customerLevel"));

@@ -495,6 +495,7 @@ public class WmsInboundService {
         jdbc.update("""
                 UPDATE wms_inbound_task_detail
                 SET received_qty = COALESCE(received_qty,0) + ?,
+                    qualified_qty = NULL,
                     batch_no = COALESCE(?, batch_no),
                     production_date = COALESCE(?, production_date),
                     expiry_date = COALESCE(?, expiry_date),

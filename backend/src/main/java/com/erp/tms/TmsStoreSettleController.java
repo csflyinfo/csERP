@@ -7,6 +7,7 @@ import com.erp.common.security.RequirePerm;
 import com.erp.common.util.BillNoGenerator;
 import com.erp.finance.FinanceController;
 import com.erp.sales.SalesReturnController;
+import com.erp.sales.SalesOwnershipResolver;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -361,6 +362,9 @@ public class TmsStoreSettleController {
         String driverName = jdbcTemplate.query(
                 "SELECT employee_name FROM base_employee WHERE employee_id = ?",
                 rs -> rs.next() ? rs.getString(1) : "", driverId);
+        SalesOwnershipResolver.Ownership ownership = received.signum() > 0
+                ? SalesOwnershipResolver.fromSources(jdbcTemplate, bills, "门店结算单据")
+                : new SalesOwnershipResolver.Ownership("", "");
 
         String settleId = TmsUtil.uuid("MJ");
         String settleNo = billNoGen.nextNo("MJ", "tms_store_settlement", "settle_no");
@@ -448,11 +452,13 @@ public class TmsStoreSettleController {
                         handler, related_bill_no, summary, business_source,
                         total_amount, verified_amount,
                         object_name, fund_account, amount,
-                        creator_name, create_time)
-                    VALUES (?, ?, ?, 'PENDING', 'CUSTOMER', ?, ?, ?, ?, ?, 'DRIVER_SETTLE', ?, 0, ?, ?, ?, ?, ?)
+                        creator_name, create_time, salesman, salesman_code)
+                    VALUES (?, ?, ?, 'PENDING', 'CUSTOMER', ?, ?, ?, ?, ?, 'DRIVER_SETTLE', ?, 0, ?, ?, ?, ?, ?, ?, ?)
                     """, receiptId, receiptNo, nowTs, customerCode, customerName,
                     driverName, settleNo, "司机现场收款 " + settleNo,
-                    received, customerName, firstAcct, received, driverName, nowTs);
+                    received, customerName, firstAcct, received, driverName, nowTs,
+                    ownership.name().isBlank() ? null : ownership.name(),
+                    ownership.code().isBlank() ? null : ownership.code());
             int sort = 1;
             for (Object[] a : settleAccounts) {
                 jdbcTemplate.update("""
@@ -655,6 +661,10 @@ public class TmsStoreSettleController {
                        CASE WHEN dd.bill_type = 'RETURN'
                             THEN -COALESCE(ra.return_amount, 0)
                             ELSE COALESCE(sr.deliver_amount, 0) END AS amount,
+                       CASE WHEN dd.bill_type = 'RETURN' THEN ra.salesman
+                            ELSE COALESCE(ar.salesman, sr.salesman) END AS salesman,
+                       CASE WHEN dd.bill_type = 'RETURN' THEN ra.salesman_code
+                            ELSE COALESCE(ar.salesman_code, sr.salesman_code) END AS salesman_code,
                        ar.ar_no
                 FROM tms_dispatch_detail dd
                 JOIN tms_dispatch d ON d.dispatch_id = dd.dispatch_id

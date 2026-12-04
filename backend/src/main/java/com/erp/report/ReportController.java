@@ -78,7 +78,7 @@ public class ReportController {
     public ApiResponse<PageResult<Map<String, Object>>> salesReport(@RequestBody PageRequest request) {
         // PRD-28 卡片6：报表中心是绕开列表的旁路出口，与销售订单列表同口径接 DataScope + 字段脱敏
         var scope = dataScope.target()
-                .warehouse("so.warehouse").customer("so.customer").salesman("so.salesman")
+                .warehouse("so.warehouse").customer("so.customer").salesman("so.salesman", "so.salesman_code")
                 .creator("so.creator_name")
                 .goodsLines("so.order_id", "sales_order_detail", "order_id")
                 .build();
@@ -206,7 +206,8 @@ public class ReportController {
         // PRD-28 卡片7：应收行走客户/业务员数据范围，应付行走供应商数据范围（两分支独立门控，
         // 参照财务收付款合并列表口径）；金额按应收/应付余额字段分别脱敏
         List<Map<String, Object>> rows = new ArrayList<>();
-        var arScope = dataScope.target().customer("customer").salesman("salesman").build();
+        var arScope = dataScope.target().customer("customer")
+                .salesman("salesman", "salesman_code").build();
         if (!arScope.isDenyAll()) {
             List<Object> args = new ArrayList<>();
             StringBuilder sql = new StringBuilder("""

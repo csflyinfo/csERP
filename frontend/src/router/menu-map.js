@@ -60,6 +60,8 @@ export const MENU_PATH = {
   'sales.invoice': '/sales-invoice',
   'sales.flying': '/fly-order',
   'sales.empty_adjust': '/empty-adjust',
+  'sales.customer_apply': '/sales/customer-audit',
+  'sales.visit_plan': '/sales/visit-plan',
 
   // 库存管理
   'inv.balance': '/stock-balance',
@@ -83,6 +85,9 @@ export const MENU_PATH = {
   'fin.prepay_writeoff': '/finance/prepay-writeoff',
   'fin.factory_expense': '/finance/factory-expense',
   'fin.factory_settle': '/finance/factory-settle',
+  'fin.sales_handover': '/finance/sales-handover',
+  'fin.sales_receipt': '/finance/sales-receipt-confirm',
+  'fin.sales_lock': '/finance/sales-lock',
   'fin.ar_detail': '/ar',
   'fin.ap': '/ap',
   'fin.receipt': '/receipt-payment',

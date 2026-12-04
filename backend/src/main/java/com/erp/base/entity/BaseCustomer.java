@@ -18,6 +18,7 @@ public class BaseCustomer {
     private String territory;
     private String routeLine;
     private String salesman;
+    private String salesmanCode;
     private String customerLevel;
     private String accountPeriodType;
     private String cutoffDay;
@@ -38,6 +39,8 @@ public class BaseCustomer {
     private BigDecimal latitude;
     private String priceGroupCode;
     private String status;
+    // 门店照片（V143，业务员端档案变更/拓店上传，PC 手工维护可留空）
+    private String storePhotoUrl;
 
     public String getCustomerId() { return customerId; }
     public void setCustomerId(String customerId) { this.customerId = customerId; }
@@ -65,6 +68,9 @@ public class BaseCustomer {
 
     public String getSalesman() { return salesman; }
     public void setSalesman(String salesman) { this.salesman = salesman; }
+
+    public String getSalesmanCode() { return salesmanCode; }
+    public void setSalesmanCode(String salesmanCode) { this.salesmanCode = salesmanCode; }
 
     public String getCustomerLevel() { return customerLevel; }
     public void setCustomerLevel(String customerLevel) { this.customerLevel = customerLevel; }
@@ -122,4 +128,7 @@ public class BaseCustomer {
 
     public String getStatus() { return status; }
     public void setStatus(String status) { this.status = status; }
+
+    public String getStorePhotoUrl() { return storePhotoUrl; }
+    public void setStorePhotoUrl(String storePhotoUrl) { this.storePhotoUrl = storePhotoUrl; }
 }

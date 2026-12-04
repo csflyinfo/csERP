@@ -42,14 +42,14 @@ public class SalesDwsService {
         int lineRows = jdbc.update("""
                 INSERT INTO rpt_dws_sales_d
                     (bill_date, customer_code, customer_name, customer_level, territory,
-                     route_line, salesman, goods_code, warehouse, goods_name, brand_name,
+                     route_line, salesman, salesman_code, goods_code, warehouse, goods_name, brand_name,
                      category_name, storage_property, biz_type,
                      signed_qty_base, signed_package_qty, signed_amount, signed_cost_amount,
                      return_qty_base, return_package_qty, return_amount, return_cost_amount,
                      updated_at)
                 SELECT v.bill_date, v.customer_code, MAX(v.customer_name),
                        MAX(cus.customer_level), MAX(cus.territory), MAX(cus.route_line),
-                       v.salesman, v.goods_code, v.warehouse,
+                       MAX(v.salesman), v.salesman_code, v.goods_code, v.warehouse,
                        MAX(dg.goods_name), MAX(dg.brand_name), MAX(dg.category_name),
                        MAX(dg.storage_property),
                        COALESCE(MAX(v.biz_type), 'NORMAL'),
@@ -70,14 +70,14 @@ public class SalesDwsService {
                 LEFT JOIN rpt_dim_goods dg ON dg.goods_code = v.goods_code
                 LEFT JOIN base_customer cus ON cus.customer_code = v.customer_code
                 WHERE v.bill_date BETWEEN ? AND ?
-                GROUP BY v.bill_date, v.customer_code, v.salesman, v.goods_code, v.warehouse, v.biz_type
+                GROUP BY v.bill_date, v.customer_code, v.salesman_code, v.goods_code, v.warehouse, v.biz_type
                 """, start, end);
 
         jdbc.update("DELETE FROM rpt_dws_sales_bill_d WHERE bill_date BETWEEN ? AND ?", start, end);
         int billRows = jdbc.update("""
                 INSERT INTO rpt_dws_sales_bill_d
                     (bill_date, bill_no, bill_type, biz_type, customer_code, customer_name,
-                     customer_level, territory, route_line, salesman, warehouse,
+                     customer_level, territory, route_line, salesman, salesman_code, warehouse,
                      signed_qty_base, signed_amount, signed_cost_amount,
                      return_qty_base, return_amount, return_cost_amount, updated_at)
                 SELECT v.bill_date, v.bill_no,
@@ -85,7 +85,7 @@ public class SalesDwsService {
                        COALESCE(MIN(v.biz_type), 'NORMAL'),
                        v.customer_code, MAX(v.customer_name),
                        MAX(cus.customer_level), MAX(cus.territory), MAX(cus.route_line),
-                       v.salesman, MAX(v.warehouse),
+                       MAX(v.salesman), v.salesman_code, MAX(v.warehouse),
                        SUM(CASE WHEN v.base_qty > 0 THEN v.base_qty ELSE 0 END),
                        SUM(CASE WHEN v.amount > 0 THEN v.amount ELSE 0 END),
                        SUM(CASE WHEN v.base_qty > 0 THEN v.cost_amount ELSE 0 END),
@@ -96,7 +96,7 @@ public class SalesDwsService {
                 FROM v_rpt_sales_detail v
                 LEFT JOIN base_customer cus ON cus.customer_code = v.customer_code
                 WHERE v.bill_date BETWEEN ? AND ?
-                GROUP BY v.bill_date, v.bill_no, v.customer_code, v.salesman
+                GROUP BY v.bill_date, v.bill_no, v.customer_code, v.salesman_code
                 """, start, end);
 
         log.info("销售 DWS 重算 {} ~ {} 完成：行粒度 {} 行，头粒度 {} 行",

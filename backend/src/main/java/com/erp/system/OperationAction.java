@@ -40,6 +40,7 @@ public final class OperationAction {
     public static final String CONFIRM    = "CONFIRM";      // 确认
     public static final String REJECT     = "REJECT";       // 驳回
     public static final String TERMINATE  = "TERMINATE";    // 终止
+    public static final String UNLOCK     = "UNLOCK";       // 强制解锁（应收结算锁巡检）
     public static final String PUSH_WMS   = "PUSH_WAREHOUSE";       // 下发仓库/WMS
     public static final String SYNC_WMS   = "SYNC_WMS_TASKS";       // 同步仓库任务
 
@@ -74,6 +75,7 @@ public final class OperationAction {
         NAMES.put(CONFIRM, "确认");
         NAMES.put(REJECT, "驳回");
         NAMES.put(TERMINATE, "终止");
+        NAMES.put(UNLOCK, "强制解锁");
         NAMES.put("PUSH_WAREHOUSE", "下发仓库");
         NAMES.put("PUSH_WAREHOUSE_WMS_FAIL", "下发仓库失败");
         NAMES.put("CANCEL_PUSH", "取消下发");

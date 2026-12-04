@@ -14,12 +14,13 @@ import MenuGrantTree from '../../components/rbac/MenuGrantTree.vue'
 import DataScopeEditor from '../../components/rbac/DataScopeEditor.vue'
 
 const GROUP_LABELS = { SYS: '系统', BIZ: '业务', WMS: '仓储', TMS: '运输' }
-const APP_LABELS = { ERP: 'ERP', WMS_PDA: '仓储 PDA', DRIVER: '司机端', ALL: '全部端' }
+const APP_LABELS = { ERP: 'ERP', WMS_PDA: '仓储 PDA', DRIVER: '司机端', SALES_APP: '业务员端', ALL: '全部端' }
 const FIELD_GROUP_LABELS = { PRICE: '价格类', AMOUNT: '金额/往来类', STOCK: '库存类', CONTACT: '联系方式类' }
 const APP_TABS = [
   { value: 'ERP', label: 'ERP 端' },
   { value: 'WMS_PDA', label: '仓储 PDA' },
   { value: 'DRIVER', label: '司机端' },
+  { value: 'SALES_APP', label: '业务员端' },
 ]
 
 // ================= 左栏：角色列表 =================
@@ -118,9 +119,9 @@ async function loadDetail(roleId) {
       appType: d.appType || 'ERP',
       remark: d.remark || '',
     })
-    // 首次选中时把三个端的树与全局功能、字段定义都拉齐（保存授权时需要跨端校验）
+    // 首次选中时把四个端的树与全局功能、字段定义都拉齐（保存授权时需要跨端校验）
     await Promise.all([
-      loadTree('ERP'), loadTree('WMS_PDA'), loadTree('DRIVER'),
+      loadTree('ERP'), loadTree('WMS_PDA'), loadTree('DRIVER'), loadTree('SALES_APP'),
       (async () => { if (!globalFuncs.value.length) globalFuncs.value = await permApi.funcsByMenu('M_GLOBAL_FUNC') })(),
       (async () => { if (!fields.value.length) fields.value = await permApi.fields() })(),
     ])
@@ -520,6 +521,7 @@ onMounted(() => loadRoles(false))
             <option value="ERP">ERP</option>
             <option value="WMS_PDA">仓储 PDA</option>
             <option value="DRIVER">司机端</option>
+            <option value="SALES_APP">业务员端</option>
             <option value="ALL">全部端</option>
           </select>
         </div>

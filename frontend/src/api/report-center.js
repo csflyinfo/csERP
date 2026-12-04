@@ -21,7 +21,13 @@ export const downloadExportTask = (taskNo) => downloadBlob('/report/center/expor
 
 /** 运维（SYS_ADMIN）：采购 DWS 手工重算 / 库存日快照重建 */
 export const recomputePurchaseDws = (body) => post('/report/center/admin/recompute-purchase', body)
+export const recomputeSalesDws = (body) => post('/report/center/admin/recompute-sales', body)
 export const rebuildStockSnapshot = (body) => post('/report/center/admin/rebuild-snapshot', body)
+
+/** 历史业务员归属异常：分页、员工候选与人工核对 */
+export const ownershipExceptionPage = (body) => post('/report/center/admin/ownership-exceptions/page', body)
+export const ownershipEmployeeCandidates = (body) => post('/report/center/admin/ownership-exceptions/employees', body)
+export const resolveOwnershipException = (body) => post('/report/center/admin/ownership-exceptions/resolve', body)
 
 /** 报表17：商品综合分析 KPI/趋势/结构 */
 export const goodsAnalysisKpi = (body) => post('/report/center/goods-analysis/kpi', body)

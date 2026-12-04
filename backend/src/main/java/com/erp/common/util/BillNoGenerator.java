@@ -114,6 +114,7 @@ public class BillNoGenerator {
             Map.entry("inv_other_outbound", Set.of("outbound_no")),
             Map.entry("inv_reject_inbound", Set.of("inbound_no")),
             Map.entry("fin_receipt_bill", Set.of("receipt_no")),
+            Map.entry("sales_handover", Set.of("handover_no")),
             Map.entry("fin_payment_bill", Set.of("payment_no")),
             Map.entry("fin_expense_bill", Set.of("expense_no")),
             Map.entry("fin_customer_statement", Set.of("statement_no")),

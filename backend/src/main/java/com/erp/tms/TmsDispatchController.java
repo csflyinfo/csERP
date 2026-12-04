@@ -136,6 +136,7 @@ public class TmsDispatchController {
                 FROM sales_receipt r
                 LEFT JOIN base_customer c ON c.customer_code = r.customer_code
                 WHERE r.status <> 'CANCELLED' AND r.sign_status = '待签收' AND r.dispatch_status = 'UNDISPATCHED'
+                  AND r.delivery_type = 'DELIVERY'
                 """);
         String customer = TmsUtil.str(filters.get("customer"));
         if (!customer.isEmpty()) { receiptSql.append(" AND (r.customer_code LIKE ? OR r.customer_name LIKE ?)"); args.add("%" + customer + "%"); args.add("%" + customer + "%"); }
@@ -285,7 +286,7 @@ public class TmsDispatchController {
         for (String receiptNo : receiptNos) {
             List<Map<String, Object>> rs = jdbcTemplate.queryForList("""
                     SELECT r.receipt_id, r.receipt_no, r.customer_code, r.customer_name,
-                           r.deliver_amount AS final_amount,
+                           r.delivery_type, r.deliver_amount AS final_amount,
                            c.territory, c.route_line, c.shipping_address AS address_detail,
                            (SELECT COALESCE(SUM(qty),0) FROM sales_receipt_detail d WHERE d.receipt_id = r.receipt_id) AS qty,
                            (SELECT COUNT(DISTINCT goods_code) FROM sales_receipt_detail d WHERE d.receipt_id = r.receipt_id) AS sku
@@ -294,6 +295,9 @@ public class TmsDispatchController {
                     """, receiptNo);
             if (rs.isEmpty()) continue;
             Map<String, Object> r = rs.get(0);
+            if ("SELF_PICKUP".equals(TmsUtil.str(r.get("delivery_type")))) {
+                throw new IllegalArgumentException("发货单 " + receiptNo + " 为客户自提，不能加入 TMS 派单");
+            }
             BigDecimal qty = TmsUtil.toBd(r.get("qty"));
             loadedQty = loadedQty.add(qty);
             amount = amount.add(TmsUtil.toBd(r.get("final_amount")));

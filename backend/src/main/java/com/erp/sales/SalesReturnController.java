@@ -82,6 +82,8 @@ public class SalesReturnController {
     /** 业务日结封单守卫（PRD-33）：已生效单据的审核/反审核落库前显式判封单。 */
     private final BizDayCloseGuard dayCloseGuard;
     private final com.erp.base.GoodsImportSupport goodsImportSupport;
+    private final com.erp.sales.app.SalesAppNotificationService notifications;
+    private final com.erp.finance.account.CustomerAccountService customerAccountService;
 
     public SalesReturnController(JdbcTemplate jdbcTemplate,
                                  InventoryCostService inventoryCostService,
@@ -92,7 +94,9 @@ public class SalesReturnController {
                                  com.erp.common.security.datascope.DataScopeService dataScope,
                                  com.erp.common.security.FieldMasker fieldMasker,
                                  BizDayCloseGuard dayCloseGuard,
-                                 com.erp.base.GoodsImportSupport goodsImportSupport) {
+                                 com.erp.base.GoodsImportSupport goodsImportSupport,
+                                 com.erp.sales.app.SalesAppNotificationService notifications,
+                                 com.erp.finance.account.CustomerAccountService customerAccountService) {
         this.jdbcTemplate = jdbcTemplate;
         this.inventoryCostService = inventoryCostService;
         this.billNoGen = billNoGen;
@@ -103,6 +107,8 @@ public class SalesReturnController {
         this.fieldMasker = fieldMasker;
         this.dayCloseGuard = dayCloseGuard;
         this.goodsImportSupport = goodsImportSupport;
+        this.notifications = notifications;
+        this.customerAccountService = customerAccountService;
     }
 
     /** 销售退货准入：可销售商品可退，兑换物虽不可销但允许销退。 */
@@ -112,10 +118,11 @@ public class SalesReturnController {
                 com.erp.base.GoodsImportSupport.Scene.SALES_RETURN);
     }
 
-    /** 销售退货单列表/详情共用数据范围目标：仓库/客户/建档人 + 商品分类/品牌按明细行（无业务员维度）。 */
+    /** 销售退货单列表/详情共用数据范围目标：仓库/客户/业务员/建档人 + 商品分类/品牌按明细行。 */
     private com.erp.common.security.datascope.DataScopeService.ScopeTarget applyScopeTarget() {
         return dataScope.target()
-                .warehouse("a.warehouse").customer("a.customer_name").creator("a.creator_name")
+                .warehouse("a.warehouse").customer("a.customer_name")
+                .salesman("a.salesman", "a.salesman_code").creator("a.creator_name")
                 .goodsLines("a.apply_id", "sales_return_apply_detail", "apply_id");
     }
 
@@ -362,6 +369,7 @@ public class SalesReturnController {
                        a.amount, a.return_amount, a.inbound_amount,
                        a.return_reason, a.status, a.inbound_generated,
                        a.return_type, a.logistics_status, a.driver_name, a.arrange_time, a.push_time,
+                       a.salesman, a.salesman_code,
                        a.creator_name, a.confirmed_user, a.confirmed_time, a.audit_user, a.audit_time, a.create_time, a.remark
                 FROM sales_return_apply a WHERE 1=1
                 """);
@@ -474,17 +482,25 @@ public class SalesReturnController {
                 .map(l -> str(l.get("sourceOutboundNo")))
                 .filter(s -> !s.isBlank())
                 .findFirst().orElse("");
+        // 表头退货来源方式：任一行按品即整体按品（V141 起表头可筛选，与行级 return_mode 同值）
+        String headSourceType = reqDetails.stream()
+                .anyMatch(l -> "BY_GOODS".equals(strOrDefault(l.get("returnMode"), "BY_BILL")))
+                ? "BY_GOODS" : "BY_BILL";
+        SalesOwnership ownership = resolveReturnOwnership(
+                reqDetails, str(request.get("customerCode")), "", "");
 
         jdbcTemplate.update("""
                 INSERT INTO sales_return_apply(apply_id, apply_no, source_outbound_no,
                     customer_code, customer_name, warehouse, bill_date,
                     qty, return_qty, amount, return_amount, return_reason, status,
-                    return_type, logistics_status, creator_name, remark)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '系统管理员', ?)
+                    return_type, logistics_status, salesman, salesman_code, creator_name, remark,
+                    source_type)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '系统管理员', ?, ?)
                 """, id, no, headSourceNo.isBlank() ? null : headSourceNo,
                 str(request.get("customerCode")), customer, warehouse, billDate,
                 totalQty, totalQty, totalAmount, totalAmount, returnReason, status,
-                returnType, LOGISTICS_UNARRANGED, remark);
+                returnType, LOGISTICS_UNARRANGED, ownership.name(), ownership.code(), remark,
+                headSourceType);
 
         for (Map<String, Object> line : reqDetails) {
             insertApplyDetail(id, line);
@@ -557,16 +573,23 @@ public class SalesReturnController {
                 .map(l -> str(l.get("sourceOutboundNo")))
                 .filter(s -> !s.isBlank())
                 .findFirst().orElse("");
+        String customerCode = strOrDefault(
+                request.get("customerCode"), str(pick(existing, "customer_code")));
+        SalesOwnership ownership = resolveReturnOwnership(reqDetails, customerCode,
+                str(pick(existing, "salesman")), str(pick(existing, "salesman_code")));
+        String headSourceType = reqDetails.stream()
+                .anyMatch(l -> "BY_GOODS".equals(strOrDefault(l.get("returnMode"), "BY_BILL")))
+                ? "BY_GOODS" : "BY_BILL";
 
         jdbcTemplate.update("""
                 UPDATE sales_return_apply SET source_outbound_no=?, customer_code=?, customer_name=?,
                     warehouse=?, bill_date=?, qty=?, return_qty=?, amount=?, return_amount=?,
-                    return_reason=?, return_type=?, remark=?
+                    return_reason=?, return_type=?, salesman=?, salesman_code=?, remark=?,
+                    source_type=?
                 WHERE apply_id=?
                 """, headSourceNo.isBlank() ? null : headSourceNo,
-                strOrDefault(request.get("customerCode"), str(pick(existing, "customer_code"))),
-                customer, warehouse, billDate, totalQty, totalReturnQty, totalAmount, totalAmount,
-                returnReason, returnType, remark, applyId);
+                customerCode, customer, warehouse, billDate, totalQty, totalReturnQty, totalAmount, totalAmount,
+                returnReason, returnType, ownership.name(), ownership.code(), remark, headSourceType, applyId);
 
         for (Map<String, Object> line : reqDetails) {
             insertApplyDetail(applyId, line);
@@ -848,18 +871,41 @@ public class SalesReturnController {
     private String writeReturnAr(String applyId, String applyNo, String auditUser) {
         Map<String, Object> order = findApplyById(applyId);
         String customer = str(pick(order, "customer_name"));
-        // 退货金额（签收/入库后确定）；历史单据 return_amount 为 0 时回退申请金额，避免写出 0 应收
+        String returnType = normalizeReturnType(pick(order, "return_type"));
+        // 退货金额（签收/入库后确定）；历史单据 return_amount 为 0 且无入库单事实时回退申请金额，
+        // 避免写出 0 应收。自提到仓一旦有入库单，return_amount 以实收为准（全不合格 = 0 不回退）
         BigDecimal returnAmount = toBd(pick(order, "return_amount"));
-        if (returnAmount.signum() == 0) returnAmount = toBd(pick(order, "amount"));
+        boolean warehouseInbound = RETURN_TYPE_WAREHOUSE.equals(returnType);
+        List<Map<String, Object>> sriLines = warehouseInbound ? jdbcTemplate.queryForList("""
+                SELECT d.qty, d.price, ad.tax_rate
+                FROM sales_return_inbound_detail d
+                JOIN sales_return_inbound h ON h.inbound_id = d.inbound_id
+                LEFT JOIN sales_return_apply_detail ad ON ad.detail_id = d.apply_detail_id
+                WHERE h.source_apply_no = ?
+                """, applyNo) : List.of();
+        if (returnAmount.signum() == 0 && sriLines.isEmpty()) {
+            returnAmount = toBd(pick(order, "amount"));
+        }
 
-        // 税额按行实际退货数量倒算（价内税），行退货数量优先取签收数
-        List<Map<String, Object>> details = jdbcTemplate.queryForList(
-                "SELECT * FROM sales_return_apply_detail WHERE apply_id = ?", applyId);
+        // 税额按行实际退货数量倒算（价内税）：
+        //   自提到仓 → 按退货入库单实收倒算（部分入库/整行未收/全不合格时按申请数算税会虚高，V141 修复）
+        //   司机回收 → 按行签收数倒算（签收数定死退货金额，少收不调）
         BigDecimal totalTaxAmount = BigDecimal.ZERO;
-        for (Map<String, Object> d : details) {
-            BigDecimal lineAmount = effectiveLineAmount(d);
-            BigDecimal lineTax = taxInclusiveTax(lineAmount, parseTaxRate(str(pick(d, "tax_rate"))));
-            totalTaxAmount = totalTaxAmount.add(lineTax);
+        if (!sriLines.isEmpty()) {
+            for (Map<String, Object> s : sriLines) {
+                BigDecimal lineAmount = toBd(pick(s, "qty")).multiply(toBd(pick(s, "price")))
+                        .setScale(2, RoundingMode.HALF_UP);
+                totalTaxAmount = totalTaxAmount.add(
+                        taxInclusiveTax(lineAmount, parseTaxRate(str(pick(s, "tax_rate")))));
+            }
+        } else {
+            List<Map<String, Object>> details = jdbcTemplate.queryForList(
+                    "SELECT * FROM sales_return_apply_detail WHERE apply_id = ?", applyId);
+            for (Map<String, Object> d : details) {
+                BigDecimal lineAmount = effectiveLineAmount(d, returnType);
+                BigDecimal lineTax = taxInclusiveTax(lineAmount, parseTaxRate(str(pick(d, "tax_rate"))));
+                totalTaxAmount = totalTaxAmount.add(lineTax);
+            }
         }
         BigDecimal taxExcludedAmount = returnAmount.subtract(totalTaxAmount);
 
@@ -871,11 +917,13 @@ public class SalesReturnController {
             String arId = "AR" + UUID.randomUUID().toString().replace("-", "").substring(0, 12).toUpperCase();
             arNo = billNoGen.nextNo("AR", "fin_ar", "ar_no");
             jdbcTemplate.update("""
-                    INSERT INTO fin_ar(ar_id, ar_no, source_bill, customer,
+                    INSERT INTO fin_ar(ar_id, ar_no, source_bill, customer, salesman, salesman_code,
                         ar_amount, received_amount, unreceived_amount, due_date, status)
-                    VALUES (?, ?, ?, ?, ?, 0, ?, DATEADD('DAY', 30, CURRENT_DATE), 'UNVERIFIED')
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, DATEADD('DAY', 30, CURRENT_DATE), 'UNVERIFIED')
                     """, arId, arNo, applyNo, customer,
+                    emptyToNull(pick(order, "salesman")), emptyToNull(pick(order, "salesman_code")),
                     returnAmount.negate(), returnAmount.negate());
+            customerAccountService.postArForming(arNo);
         } else {
             arNo = "";
         }
@@ -888,6 +936,16 @@ public class SalesReturnController {
 
         // 总账钩子：销售退货（应收红冲）事件；人工审核与司机回收自动审核均汇聚于此
         glHooks.onSalesReturnAudited(applyNo);
+
+        // 退货审核终态（APPROVED + 负向应收）→ 通知申请人。人工审核与司机回收自动审核
+        // 两个入口各自只触发一次（状态机互斥），主事务回滚不通知；PC 创建的退货单
+        // 无 creator_employee_id，静默跳过。
+        notifications.notifyAfterCommit(
+                emptyToNull(pick(order, "creator_employee_id")),
+                "RETURN", "退货单已审核",
+                "退货单 " + applyNo + " 已审核通过，冲减应收 "
+                        + plain(returnAmount.negate()) + " 元",
+                "RETURN", applyNo);
 
         return "已审核，按退货金额 " + plain(returnAmount) + " 写入负向应收"
                 + (arNo.isBlank() ? "（应收已存在，未重复写入）" : " " + arNo)
@@ -933,6 +991,9 @@ public class SalesReturnController {
             if (toBd(pick(ar, "received_amount")).compareTo(BigDecimal.ZERO) != 0) {
                 throw new IllegalArgumentException("已有收款记录，无法反审核");
             }
+        }
+        for (Map<String, Object> ar : arRows) {
+            customerAccountService.deleteArForming(str(pick(ar, "ar_no")));
         }
         jdbcTemplate.update("DELETE FROM fin_ar WHERE source_bill = ?", applyNo);
 
@@ -1217,32 +1278,53 @@ public class SalesReturnController {
         List<Map<String, Object>> taskHead = jdbcTemplate.queryForList(
                 "SELECT warehouse FROM wms_inbound_task WHERE task_id = ?", wmsTaskId);
         String wmsWarehouse = taskHead.isEmpty() ? "" : str(pick(taskHead.get(0), "warehouse"));
-        String fallbackWh = wmsWarehouse.isBlank() ? headWarehouse : wmsWarehouse;
 
         List<Map<String, Object>> wmsDetails = jdbcTemplate.queryForList("""
                 SELECT detail_id, received_qty, qualified_qty, batch_no, production_date, remark
                 FROM wms_inbound_task_detail WHERE task_id = ?
                 """, wmsTaskId);
         for (Map<String, Object> wd : wmsDetails) {
-            BigDecimal received = toBd(pick(wd, "received_qty"));
-            if (received.signum() <= 0) continue;
             String remark = str(pick(wd, "remark"));
             String sriDetailId = "";
             if (remark.startsWith("SRI_DID=")) sriDetailId = remark.substring("SRI_DID=".length());
             if (sriDetailId.isBlank()) continue;
-            // 合格数量优先（复检不通过数量已从 received_qty 扣减后落到 qualified_qty）
-            BigDecimal qualified = toBd(pick(wd, "qualified_qty"));
-            BigDecimal inboundQty = qualified.signum() > 0 ? qualified : received;
-            jdbcTemplate.update("""
-                    UPDATE sales_return_inbound_detail
-                    SET qty = ?,
-                        batch_no = COALESCE(NULLIF(?, ''), batch_no),
-                        production_date = COALESCE(?, production_date),
-                        warehouse = COALESCE(NULLIF(warehouse, ''), ?)
-                    WHERE detail_id = ?
-                    """, inboundQty, str(pick(wd, "batch_no")), pick(wd, "production_date"),
-                    fallbackWh, sriDetailId);
+            BigDecimal received = toBd(pick(wd, "received_qty"));
+            if (received.signum() < 0) received = BigDecimal.ZERO;
+            // 合格数量：复检通过后写死（0 = 全不合格，必须回退为 0 而不是回退实收数）；
+            // qualified_qty 为 NULL = 未复检（免复核模式），按实收数量入库
+            Object qualifiedObj = pick(wd, "qualified_qty");
+            BigDecimal inboundQty = qualifiedObj == null ? received : toBd(qualifiedObj);
+            if (inboundQty.signum() < 0) inboundQty = BigDecimal.ZERO;
+            // 金额按实收重算：部分入库/整行未收的行金额必须与实际收货一致（V141 修复）
+            List<Map<String, Object>> sriRows = jdbcTemplate.queryForList(
+                    "SELECT price FROM sales_return_inbound_detail WHERE detail_id = ?", sriDetailId);
+            BigDecimal price = sriRows.isEmpty() ? BigDecimal.ZERO : toBd(pick(sriRows.get(0), "price"));
+            BigDecimal amount = inboundQty.multiply(price).setScale(2, RoundingMode.HALF_UP);
+            if (!wmsWarehouse.isBlank()) {
+                // WMS 任务仓库必须生效：非空即覆盖行级仓库（原 COALESCE(NULLIF(warehouse,''), ?)
+                // 让已预填行级仓库的行永远吃不到任务仓库，V141 修复）
+                jdbcTemplate.update("""
+                        UPDATE sales_return_inbound_detail
+                        SET qty = ?, amount = ?,
+                            batch_no = COALESCE(NULLIF(?, ''), batch_no),
+                            production_date = COALESCE(?, production_date),
+                            warehouse = ?
+                        WHERE detail_id = ?
+                        """, inboundQty, amount, str(pick(wd, "batch_no")), pick(wd, "production_date"),
+                        wmsWarehouse, sriDetailId);
+            } else {
+                jdbcTemplate.update("""
+                        UPDATE sales_return_inbound_detail
+                        SET qty = ?, amount = ?,
+                            batch_no = COALESCE(NULLIF(?, ''), batch_no),
+                            production_date = COALESCE(?, production_date)
+                        WHERE detail_id = ?
+                        """, inboundQty, amount, str(pick(wd, "batch_no")), pick(wd, "production_date"),
+                        sriDetailId);
+            }
         }
+        // 部分入库：表头数量/金额按实际收货重算（V141 修复）
+        recalcInboundHead(str(pick(head, "inbound_id")));
 
         return doAuditInbound(inboundNo, operator);
     }
@@ -1319,13 +1401,19 @@ public class SalesReturnController {
                         batchNo, str(pick(d, "detail_id")));
             }
 
-            // 退货入库成本 = 当前库存成本单价
+            // 多单位换算回基本单位（V141 修复）：优先申请行快照 convert_qty/base_qty，
+            // 其次来源出库行 small_unit_qty/qty，全部缺失按第 1 档换算率 1 ——
+            // 库存台账与成本必须按基本单位入账，否则 2 箱会被记成 2 个基本单位
+            BigDecimal factor = inboundBaseFactor(d);
+            BigDecimal baseQty = qty.multiply(factor);
+
+            // 退货入库成本 = 当前库存成本单价 × 基本单位数量
             BigDecimal costPrice = inventoryCostService.getCurrentCostPrice(goodsCode, warehouse);
-            BigDecimal costAmount = qty.multiply(costPrice).setScale(2, RoundingMode.HALF_UP);
+            BigDecimal costAmount = baseQty.multiply(costPrice).setScale(2, RoundingMode.HALF_UP);
             totalCostAmount = totalCostAmount.add(costAmount);
 
             // 回库 + 写流水（purchaseInbound 支持空批次，内部按 COALESCE(batch_no,'') 聚合）
-            inventoryCostService.purchaseInbound(goodsCode, goodsName, warehouse, batchNo, qty, costPrice, inboundNo, productionDate);
+            inventoryCostService.purchaseInbound(goodsCode, goodsName, warehouse, batchNo, baseQty, costPrice, inboundNo, productionDate);
 
             jdbcTemplate.update("""
                     UPDATE sales_return_inbound_detail SET cost_price=?, cost_amount=?
@@ -1362,6 +1450,17 @@ public class SalesReturnController {
 
         log("sales.return.inbound", "AUDIT", inboundNo,
                 "退货入库审核 → 回库，成本 " + totalCostAmount + applyEffect + "（操作人：" + op + "）");
+
+        // 退货实际入库（入库单 PENDING→APPROVED，货已回库）→ 通知退货单申请人。
+        // PC 端点与 WMS 回调共用本方法，状态机保证每个入库单只审核一次；
+        // PC 创建的退货单无 creator_employee_id，静默跳过。
+        notifications.notifyAfterCommit(
+                creatorEmployeeIdOf(applyNo),
+                "RETURN", "退货已实际入库",
+                "退货入库单 " + inboundNo + " 已审核，实际入库 "
+                        + plain(toBd(pick(ib, "qty"))) + " 件",
+                "RETURN", inboundNo);
+
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("inboundId", inboundId);
         result.put("inboundNo", inboundNo);
@@ -1369,6 +1468,49 @@ public class SalesReturnController {
         result.put("costAmount", totalCostAmount);
         result.put("effect", "库存已回库，成本已计价，入库数量已回写退货单" + applyEffect);
         return result;
+    }
+
+    /** 退货单申请人 employee_id（APP 创建退货单时由 JWT 写入；PC 创建的为 NULL）。 */
+    private String creatorEmployeeIdOf(String applyNo) {
+        if (applyNo == null || applyNo.isBlank()) return null;
+        List<String> rows = jdbcTemplate.queryForList(
+                "SELECT creator_employee_id FROM sales_return_apply WHERE apply_no = ?",
+                String.class, applyNo);
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    /**
+     * 入库行换算基本单位因子（V141 修复）：
+     * 申请行 convert_qty 快照 → 申请行 base_qty/qty 比值 → 来源出库行 small_unit_qty/qty 比值 → 1。
+     */
+    private BigDecimal inboundBaseFactor(Map<String, Object> inboundDetail) {
+        String adId = str(pick(inboundDetail, "apply_detail_id"));
+        if (!adId.isBlank()) {
+            List<Map<String, Object>> adRows = jdbcTemplate.queryForList(
+                    "SELECT convert_qty, base_qty, qty FROM sales_return_apply_detail WHERE detail_id = ?", adId);
+            if (!adRows.isEmpty()) {
+                BigDecimal convert = toBd(pick(adRows.get(0), "convert_qty"));
+                if (convert.signum() > 0) return convert;
+                BigDecimal base = toBd(pick(adRows.get(0), "base_qty"));
+                BigDecimal q = toBd(pick(adRows.get(0), "qty"));
+                if (q.signum() > 0 && base.signum() > 0) {
+                    return base.divide(q, 6, RoundingMode.HALF_UP);
+                }
+            }
+        }
+        String sourceDetailId = str(pick(inboundDetail, "source_detail_id"));
+        if (!sourceDetailId.isBlank()) {
+            List<Map<String, Object>> sdRows = jdbcTemplate.queryForList(
+                    "SELECT small_unit_qty, qty FROM sales_outbound_detail WHERE detail_id = ?", sourceDetailId);
+            if (!sdRows.isEmpty()) {
+                BigDecimal small = toBd(pick(sdRows.get(0), "small_unit_qty"));
+                BigDecimal q = toBd(pick(sdRows.get(0), "qty"));
+                if (q.signum() > 0 && small.signum() > 0) {
+                    return small.divide(q, 6, RoundingMode.HALF_UP);
+                }
+            }
+        }
+        return BigDecimal.ONE;
     }
 
     /**
@@ -1497,10 +1639,12 @@ public class SalesReturnController {
 
         jdbcTemplate.update("""
                 INSERT INTO sales_return_inbound(inbound_id, inbound_no, source_apply_no,
-                    customer_code, customer_name, warehouse, bill_date, qty, amount, status, remark)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)
+                    customer_code, customer_name, warehouse, bill_date, qty, amount, status,
+                    salesman_code, remark)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)
                 """, inboundId, inboundNo, applyNo,
-                customerCode, customerName, warehouse, billDate, totalQty, totalAmount, remark);
+                customerCode, customerName, warehouse, billDate, totalQty, totalAmount,
+                emptyToNull(pick(apply, "salesman_code")), remark);
 
         for (Map<String, Object> ad : effectiveLines) {
             BigDecimal q = toBd(ad.get("_inboundQty"));
@@ -1667,6 +1811,73 @@ public class SalesReturnController {
         return rows.get(0);
     }
 
+    /** 退货归属沿来源出库单快照；按品无来源单时才取客户当前归属，不按姓名猜测历史单据。 */
+    private SalesOwnership resolveReturnOwnership(List<Map<String, Object>> details, String customerCode,
+                                                   String fallbackName, String fallbackCode) {
+        Set<String> sourceNos = details.stream()
+                .map(l -> str(l.get("sourceOutboundNo")))
+                .filter(s -> !s.isBlank())
+                .collect(Collectors.toCollection(LinkedHashSet::new));
+        SalesOwnership resolved = null;
+        for (String sourceNo : sourceNos) {
+            List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                    "SELECT salesman, salesman_code FROM sales_outbound WHERE outbound_no = ? OR outbound_id = ?",
+                    sourceNo, sourceNo);
+            if (rows.isEmpty()) throw new IllegalArgumentException("来源销售出库单不存在：" + sourceNo);
+            SalesOwnership current = completeOwnership(
+                    str(pick(rows.get(0), "salesman")), str(pick(rows.get(0), "salesman_code")),
+                    "来源出库单 " + sourceNo);
+            if (current == null) {
+                throw new IllegalArgumentException("来源出库单 " + sourceNo + " 缺少业务员归属，请先核对原销售单");
+            }
+            if (resolved != null && !resolved.code().equals(current.code())) {
+                throw new IllegalArgumentException("退货明细来源业务员不一致，请按业务员分开创建退货单");
+            }
+            resolved = current;
+        }
+        if (resolved != null) return resolved;
+
+        if (!customerCode.isBlank()) {
+            List<Map<String, Object>> customers = jdbcTemplate.queryForList(
+                    "SELECT salesman, salesman_code FROM base_customer WHERE customer_code = ?", customerCode);
+            if (customers.size() == 1) {
+                SalesOwnership current = completeOwnership(
+                        str(pick(customers.get(0), "salesman")),
+                        str(pick(customers.get(0), "salesman_code")), "客户 " + customerCode);
+                if (current != null) return current;
+            }
+        }
+        SalesOwnership fallback = completeOwnership(fallbackName, fallbackCode, "退货单");
+        if (fallback != null) return fallback;
+        throw new IllegalArgumentException("无法确定退货业务员，请先核对客户归属或关联来源出库单");
+    }
+
+    private SalesOwnership completeOwnership(String name, String code, String sourceLabel) {
+        if (!name.isBlank() && !code.isBlank()) return new SalesOwnership(name, code);
+        if (!code.isBlank()) {
+            List<String> names = jdbcTemplate.queryForList(
+                    "SELECT employee_name FROM base_employee WHERE employee_code = ?", String.class, code);
+            if (names.size() != 1) {
+                throw new IllegalArgumentException(sourceLabel + " 的业务员编号未唯一匹配人员档案，请先核对");
+            }
+            return new SalesOwnership(names.get(0), code);
+        }
+        if (!name.isBlank()) {
+            List<Map<String, Object>> employees = jdbcTemplate.queryForList(
+                    "SELECT employee_name, employee_code FROM base_employee WHERE employee_name = ?", name);
+            if (employees.size() != 1) {
+                throw new IllegalArgumentException(employees.isEmpty()
+                        ? sourceLabel + " 的业务员未匹配人员档案，请先核对"
+                        : sourceLabel + " 的业务员姓名不唯一，请先按人员编号核对");
+            }
+            return new SalesOwnership(str(pick(employees.get(0), "employee_name")),
+                    str(pick(employees.get(0), "employee_code")));
+        }
+        return null;
+    }
+
+    private record SalesOwnership(String name, String code) {}
+
     private void validateDetails(List<Map<String, Object>> details, String excludeApplyId) {
         for (Map<String, Object> line : details) {
             String goodsCode = str(line.get("goodsCode"));
@@ -1682,8 +1893,9 @@ public class SalesReturnController {
                 if (sourceDetailId.isBlank()) {
                     throw new IllegalArgumentException("商品 " + goodsName + " 是按单退货，但缺少源单行信息");
                 }
+                // 源单行加锁（FOR UPDATE）：并发超退在此串行化，占用数在锁后重算（V141 修复）
                 List<Map<String, Object>> srcRows = jdbcTemplate.queryForList(
-                        "SELECT qty FROM sales_outbound_detail WHERE detail_id = ?", sourceDetailId);
+                        "SELECT qty FROM sales_outbound_detail WHERE detail_id = ? FOR UPDATE", sourceDetailId);
                 if (srcRows.isEmpty()) {
                     throw new IllegalArgumentException("商品 " + goodsName + " 的源单行不存在：" + sourceDetailId);
                 }
@@ -1706,11 +1918,25 @@ public class SalesReturnController {
             // 按品退货（BY_GOODS）不校验库存：销售退货是入库类单据，退回的货是客户手里的，
             // 与本仓当前库存无关。仓库当前可用库存仅作参考展示，不作为数量上限。
 
-            // 同商品不允许重复
+            // 同商品去重按模式区分（V141 修复：同商品不同源行/不同单位是合法明细，不能按商品编码一刀切）：
+            //   按单 → 按来源明细行去重；按品 → 按商品+单位去重
             boolean dup = false;
             for (Map<String, Object> other : details) {
                 if (other == line) continue;
-                if (goodsCode.equals(str(other.get("goodsCode")))) { dup = true; break; }
+                if (!goodsCode.equals(str(other.get("goodsCode")))) continue;
+                if ("BY_BILL".equals(mode)) {
+                    String thisSource = str(line.get("sourceDetailId"));
+                    if (!thisSource.isBlank() && thisSource.equals(str(other.get("sourceDetailId")))) {
+                        dup = true;
+                        break;
+                    }
+                } else {
+                    String thisUnit = str(line.get("unitName"));
+                    if (!thisUnit.isBlank() && thisUnit.equals(str(other.get("unitName")))) {
+                        dup = true;
+                        break;
+                    }
+                }
             }
             if (dup) {
                 throw new IllegalArgumentException("商品 " + goodsName + " 已在退货明细中，请勿重复添加");
@@ -1727,19 +1953,30 @@ public class SalesReturnController {
         BigDecimal p = toBd(line.get("price"));
         BigDecimal a = line.get("_amount") instanceof BigDecimal bd
                 ? bd : q.multiply(p).setScale(2, RoundingMode.HALF_UP);
+        // 多单位快照（V141）：unit_level/convert_qty/base_qty 随申请行落库，
+        // 生成入库/回库/金额全链用同一换算口径；缺省按第 1 档换算率 1
+        int unitLevel = line.get("unitLevel") instanceof Number n ? n.intValue() : 1;
+        if (unitLevel < 1) unitLevel = 1;
+        BigDecimal convertQty = toBd(line.get("convertQty"));
+        if (convertQty.signum() <= 0) convertQty = BigDecimal.ONE;
+        BigDecimal baseQty = toBd(line.get("baseQty"));
+        if (baseQty.signum() <= 0) baseQty = q.multiply(convertQty);
         String detailId = "SRAD" + UUID.randomUUID().toString().replace("-", "").substring(0, 12).toUpperCase();
         jdbcTemplate.update("""
                 INSERT INTO sales_return_apply_detail(detail_id, apply_id, goods_code, goods_name, spec, unit_name,
                     qty, price, amount, tax_rate, remark,
                     batch_no, production_date,
                     return_mode, source_outbound_no, source_detail_id,
-                    returnable_qty, cost_price, available_stock)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
+                    returnable_qty, cost_price, available_stock,
+                    unit_level, convert_qty, base_qty, line_reason, price_adjust_reason)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, detailId, applyId,
                 str(line.get("goodsCode")), str(line.get("goodsName")), str(line.get("spec")),
                 str(line.get("unitName")),
                 q, p, a,
                 strOrDefault(line.get("taxRate"), "13%"),
+                // remark 列沿用行备注语义；行原因同时落 line_reason（V141）
+                emptyToNull(line.get("lineReason")),
                 // 批次/生产日期必须随申请行落库：仓库抽屉与 pushWarehouse 生成都只读这张表，
                 // 以前这里漏写导致回库单批次恒为 NULL，台账按批次分区的结存全部错位
                 emptyToNull(line.get("batchNo")),
@@ -1749,7 +1986,10 @@ public class SalesReturnController {
                 emptyToNull(line.get("sourceDetailId")),
                 toBd(line.get("returnableQty")),
                 toBd(line.get("costPrice")),
-                toBd(line.get("availableStock")));
+                toBd(line.get("availableStock")),
+                unitLevel, convertQty, baseQty,
+                emptyToNull(line.get("lineReason")),
+                emptyToNull(line.get("priceAdjustReason")));
     }
 
     private static String emptyToNull(Object o) {
@@ -1852,14 +2092,27 @@ public class SalesReturnController {
     }
 
     /**
-     * 明细行的实际退货金额：有签收数量时按签收数量算，否则按申请数量算。
-     * <p>
-     * 自提到仓链路 {@code signed_qty} 恒为 0，天然落到申请数量口径。
+     * 明细行的实际退货金额（按退货方式分口径，V141 修复）：
+     * <ul>
+     *   <li>自提到仓：有实收入库数量时按入库数量算（历史行无实收时回退申请数量）</li>
+     *   <li>司机回收：有签收数量时按签收数量算，否则按申请数量算</li>
+     * </ul>
      */
-    private static BigDecimal effectiveLineAmount(Map<String, Object> detail) {
-        BigDecimal qty = toBd(pick(detail, "signed_qty"));
-        if (qty.signum() <= 0) qty = toBd(pick(detail, "qty"));
+    private static BigDecimal effectiveLineAmount(Map<String, Object> detail, String returnType) {
+        BigDecimal qty;
+        if (RETURN_TYPE_WAREHOUSE.equals(returnType)) {
+            qty = toBd(pick(detail, "inbound_qty"));
+            if (qty.signum() <= 0) qty = toBd(pick(detail, "qty"));
+        } else {
+            qty = toBd(pick(detail, "signed_qty"));
+            if (qty.signum() <= 0) qty = toBd(pick(detail, "qty"));
+        }
         return qty.multiply(toBd(pick(detail, "price"))).setScale(2, RoundingMode.HALF_UP);
+    }
+
+    /** 司机回收口径的行退货金额（签收数优先，司机签收联动使用）。 */
+    private static BigDecimal effectiveLineAmount(Map<String, Object> detail) {
+        return effectiveLineAmount(detail, RETURN_TYPE_DRIVER);
     }
 
     /**

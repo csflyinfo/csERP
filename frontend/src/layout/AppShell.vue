@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref, watch, onMounted } from 'vue'
+import { computed, ref, watch, onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '../stores/auth.js'
 import { useAppStore } from '../stores/app.js'
@@ -41,7 +41,9 @@ const envBadge = import.meta.env.VITE_APP_BADGE || ''
 if (typeof document !== 'undefined' && import.meta.env.VITE_APP_TITLE) {
   document.title = import.meta.env.VITE_APP_TITLE
 }
-const menuCollapsed = ref(false)
+const narrowMedia = typeof window !== 'undefined' ? window.matchMedia('(max-width: 768px)') : null
+const isNarrowViewport = ref(narrowMedia?.matches ?? false)
+const menuCollapsed = ref(isNarrowViewport.value)
 const toastText = ref('')
 const todoCount = ref(0)
 const notifyCount = ref(0)
@@ -65,16 +67,28 @@ async function loadCounts() {
   } catch (e) {}
 }
 
+let countTimer
+function onViewportChange(event) {
+  isNarrowViewport.value = event.matches
+  // 进入窄屏时收起导航，回到桌面时恢复展开；抽屉展开状态由用户单独控制。
+  menuCollapsed.value = event.matches
+}
+
 onMounted(() => {
   loadCounts()
-  const timer = setInterval(loadCounts, 30000)
+  countTimer = setInterval(loadCounts, 30000)
+  narrowMedia?.addEventListener('change', onViewportChange)
   // 刷新后 auth.user 为 null（只持久化 token），补拉资料以驱动超管菜单与强制改密
   if (auth.token && !auth.user) {
     auth.fetchProfile().catch(() => {})
   }
   // 菜单树通常已由路由守卫预拉；此处兜底（如从旧标签页恢复时）
   if (auth.token) menuStore.ensure().catch(() => {})
-  return () => clearInterval(timer)
+})
+
+onUnmounted(() => {
+  clearInterval(countTimer)
+  narrowMedia?.removeEventListener('change', onViewportChange)
 })
 
 function onPwdSaved() {
@@ -342,6 +356,7 @@ function navigate(code) {
   // 打开页面后展开态回归"跟随当前页面所属根"，避免顶栏 tab 切到别的模块时还停在旧目录
   rootOverride.value = null
   router.push(path)
+  if (isNarrowViewport.value) menuCollapsed.value = true
 }
 
 /**
@@ -404,11 +419,11 @@ function quickLocate(keyword) {
 </script>
 
 <template>
-  <div class="shell">
+  <div class="shell" :class="{ 'menu-collapsed': menuCollapsed }">
     <!-- Header -->
     <header class="top">
       <div class="brand">
-        <div class="mark"></div>{{ appTitle }}
+        <div class="mark"></div><span class="brand-name">{{ appTitle }}</span>
         <span v-if="envBadge" class="env-badge">{{ envBadge }}</span>
       </div>
       <button class="hamb" @click="menuCollapsed = !menuCollapsed">☰</button>
@@ -432,7 +447,7 @@ function quickLocate(keyword) {
         <div class="user" :class="{ on: userMenuOpen }" style="cursor:pointer" title="账户菜单"
              @click="userMenuOpen = !userMenuOpen">
           <div class="avatar">{{ currentUser?.displayName?.slice(0, 1) || '管' }}</div>
-          <span>{{ currentUser?.displayName || '管理员' }}</span>
+          <span class="user-name">{{ currentUser?.displayName || '管理员' }}</span>
           <span class="caret">▾</span>
         </div>
         <div v-if="userMenuOpen" class="user-dropdown">
@@ -444,6 +459,15 @@ function quickLocate(keyword) {
       <!-- 透明遮罩：点击页面任意处关闭账户下拉 -->
       <div v-if="userMenuOpen" class="dropdown-mask" @click="userMenuOpen = false"></div>
     </header>
+
+    <!-- 窄屏导航使用抽屉，点击遮罩或菜单项后收起，不再挤占主内容宽度。 -->
+    <button
+      v-if="isNarrowViewport && !menuCollapsed"
+      type="button"
+      class="side-backdrop"
+      aria-label="收起导航"
+      @click="menuCollapsed = true"
+    ></button>
 
     <!-- Sidebar：PRD-28 卡片8 起按用户授权菜单树渲染（支持三级：一级目录/二级页面或子目录/三级页面） -->
     <aside v-show="!menuCollapsed" class="side">

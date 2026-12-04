@@ -1,0 +1,27 @@
+name: sales_app
+description: "管理通 · 业务员端（签单、收款、对账）第一阶段可运行骨架"
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.12.2
+
+# 只声明当前骨架实际用到的依赖（全部来自现有移动工程已用依赖清单）：
+# - dio: 网络层（Bearer/统一响应解包/中文错误/401 回调）
+# - go_router: 路由与登录态重定向
+# - shared_preferences: token/会话/记住工号持久化
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.6
+  dio: ^5.4.0
+  go_router: ^13.0.0
+  shared_preferences: ^2.2.2
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true

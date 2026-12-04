@@ -65,7 +65,8 @@ export const moduleApis = {
 
   ar: { page: '/finance/ar/page', settle: '/finance/ar/settle' },
   ap: { page: '/finance/ap/page', reconcile: '/finance/reconcile/pay' },
-  receiptPayment: { page: '/finance/receipt/page', save: '/finance/receipt/create', audit: '/finance/receipt/audit', batchAudit: '/finance/receipt/batch-audit' },
+  receiptPayment: { page: '/finance/receipt/page', detail: '/finance/receipt/detail', save: '/finance/receipt/create', audit: '/finance/receipt/audit', batchAudit: '/finance/receipt/batch-audit' },
+  salesReceiptConfirm: { page: '/finance/sales-app-receipt/page', detail: '/finance/sales-app-receipt/detail' },
   paymentModule: { page: '/finance/payment/page', save: '/finance/payment/create', audit: '/finance/payment/audit', batchAudit: '/finance/payment/batch-audit' },
   reconcileRecord: { page: '/finance/reconcile-record/page' },
   arSettlement: { page: '/finance/ar-settlement/page', reconcile: '/finance/reconcile/receive' },

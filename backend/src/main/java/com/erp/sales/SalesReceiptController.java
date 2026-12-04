@@ -73,6 +73,7 @@ public class SalesReceiptController {
     private final com.erp.common.security.datascope.DataScopeService dataScope;
     private final com.erp.common.security.FieldMasker fieldMasker;
     private final BizDayCloseGuard dayCloseGuard;
+    private final com.erp.finance.account.CustomerAccountService customerAccountService;
 
     public SalesReceiptController(JdbcTemplate jdbcTemplate,
                                   com.erp.common.util.BillNoGenerator billNoGen,
@@ -81,7 +82,8 @@ public class SalesReceiptController {
                                   com.erp.finance.gl.GlHookService glHooks,
                                   com.erp.common.security.datascope.DataScopeService dataScope,
                                   com.erp.common.security.FieldMasker fieldMasker,
-                                  BizDayCloseGuard dayCloseGuard) {
+                                  BizDayCloseGuard dayCloseGuard,
+                                  com.erp.finance.account.CustomerAccountService customerAccountService) {
         this.jdbcTemplate = jdbcTemplate;
         this.billNoGen = billNoGen;
         this.rejectInboundController = rejectInboundController;
@@ -90,6 +92,7 @@ public class SalesReceiptController {
         this.dataScope = dataScope;
         this.fieldMasker = fieldMasker;
         this.dayCloseGuard = dayCloseGuard;
+        this.customerAccountService = customerAccountService;
     }
 
     /** 销售发货单列表/详情共用数据范围目标：仓库/客户/建档人 + 商品分类/品牌按明细行（无业务员维度）。 */
@@ -265,13 +268,18 @@ public class SalesReceiptController {
      * {@code source_bill} 存发货单号，收款单核销时按它反查。
      */
     private String approveAndGenerateAr(String receiptId, String receiptNo, String customer, BigDecimal signAmount) {
+        Map<String, Object> receipt = jdbcTemplate.queryForMap(
+                "SELECT salesman, salesman_code FROM sales_receipt WHERE receipt_id = ?", receiptId);
         String arId = "AR" + UUID.randomUUID().toString().replace("-", "").substring(0, 12).toUpperCase();
         String arNo = billNoGen.nextNo("AR", "fin_ar", "ar_no");
         jdbcTemplate.update("""
-                INSERT INTO fin_ar(ar_id, ar_no, source_bill, customer, salesman, ar_amount,
+                INSERT INTO fin_ar(ar_id, ar_no, source_bill, customer, salesman, salesman_code, ar_amount,
                     received_amount, unreceived_amount, due_date, overdue_days, invoice_status, status)
-                VALUES (?, ?, ?, ?, NULL, ?, 0, ?, DATEADD('DAY', 30, CURRENT_DATE), 0, '未开票', 'UNVERIFIED')
-                """, arId, arNo, receiptNo, customer, signAmount, signAmount);
+                VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, DATEADD('DAY', 30, CURRENT_DATE), 0, '未开票', 'UNVERIFIED')
+                """, arId, arNo, receiptNo, customer,
+                emptyToNull(str(pick(receipt, "salesman"))),
+                emptyToNull(str(pick(receipt, "salesman_code"))), signAmount, signAmount);
+        customerAccountService.postArForming(arNo);
 
         jdbcTemplate.update("""
                 UPDATE sales_receipt
@@ -314,6 +322,9 @@ public class SalesReceiptController {
             if (toBd(pick(ar, "received_amount")).signum() > 0) {
                 throw new IllegalArgumentException("已有收款记录，无法反审核");
             }
+        }
+        for (Map<String, Object> ar : arRows) {
+            customerAccountService.deleteArForming(str(pick(ar, "ar_no")));
         }
         jdbcTemplate.update("DELETE FROM fin_ar WHERE source_bill = ?", receiptNo);
         jdbcTemplate.update("""
@@ -578,6 +589,9 @@ public class SalesReceiptController {
 
         // 3) 撤掉签收时自动生成的应收，单据退回未审核
         String removedAr = arRows.isEmpty() ? null : str(pick(arRows.get(0), "ar_no"));
+        for (Map<String, Object> ar : arRows) {
+            customerAccountService.deleteArForming(str(pick(ar, "ar_no")));
+        }
         jdbcTemplate.update("DELETE FROM fin_ar WHERE source_bill = ?", receiptNo);
 
         // 4) 金额还原成【生单口径】：签收才产生的四个金额全部归 0，
@@ -616,7 +630,8 @@ public class SalesReceiptController {
     @Transactional
     public String generateFromOutbound(String outboundId) {
         List<Map<String, Object>> outboundRows = jdbcTemplate.queryForList("""
-                SELECT outbound_id, outbound_no, source_order, customer, warehouse, bill_date, driver
+                SELECT outbound_id, outbound_no, source_order, customer, warehouse, bill_date, driver,
+                       salesman, salesman_code, delivery_type
                 FROM sales_outbound WHERE outbound_id = ?
                 """, outboundId);
         if (outboundRows.isEmpty()) throw new IllegalArgumentException("出库单不存在：" + outboundId);
@@ -627,6 +642,9 @@ public class SalesReceiptController {
         String warehouse = str(pick(outbound, "warehouse"));
         // 司机从出库单快照过来，后续拒收入库单再从发货单快照
         String driver = str(pick(outbound, "driver"));
+        String salesman = str(pick(outbound, "salesman"));
+        String salesmanCode = str(pick(outbound, "salesman_code"));
+        String deliveryType = str(pick(outbound, "delivery_type"), "DELIVERY");
 
         // 幂等
         List<String> existing = jdbcTemplate.queryForList(
@@ -690,15 +708,17 @@ public class SalesReceiptController {
         jdbcTemplate.update("""
                 INSERT INTO sales_receipt (receipt_id, receipt_no, source_outbound_no, source_order_no,
                     customer_code, customer_name, warehouse, driver, receipt_date,
+                    salesman, salesman_code, delivery_type,
                     deliver_amount, sign_amount, reject_amount, tax_amount, expense_amount, untaxed_amount,
                     ar_status, receive_status, status, creator_name, remark,
                     sign_status, reject_qty, reject_generated)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0,
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0,
                     '未生成', '未收款', 'PENDING', '系统', NULL,
                     '待签收', 0, FALSE)
                 """,
                 receiptId, receiptNo, outboundNo, sourceOrderNo,
                 customerCode, customerName, warehouse, emptyToNull(driver), receiptDate,
+                salesman, emptyToNull(salesmanCode), deliveryType,
                 totalDeliverAmount);
 
         for (Map<String, Object> row : detailRowsToInsert) {
@@ -740,6 +760,10 @@ public class SalesReceiptController {
     }
 
     private static String str(Object o) { return o == null ? "" : String.valueOf(o); }
+    private static String str(Object o, String dft) {
+        String value = str(o);
+        return value.isBlank() ? dft : value;
+    }
     private static String emptyToNull(String s) { return (s == null || s.isBlank()) ? null : s; }
     /** BigDecimal 去掉多余尾随 0，用于错误提示 */
     private static String plain(BigDecimal v) { return v.stripTrailingZeros().toPlainString(); }

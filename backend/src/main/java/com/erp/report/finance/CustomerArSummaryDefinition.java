@@ -67,7 +67,7 @@ public class CustomerArSummaryDefinition implements ReportDefinition {
     public Plan build(ReportQueryRequest req) {
         Plan plan = new Plan();
         var scope = dataScope.target()
-                .customer("b.customer").salesman("b.salesman")
+                .customer("b.customer").salesman("b.salesman", "b.salesman_code")
                 .build();
         if (scope.isDenyAll()) return plan.denyAll();
 

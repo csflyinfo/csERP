@@ -37,7 +37,7 @@ public class RbacRoleAdminController {
 
     private static final Set<String> SCOPE_TYPES = Set.of(
             "WAREHOUSE", "CUSTOMER", "SUPPLIER", "SALESMAN", "OWNER", "GOODS_CATEGORY", "BRAND");
-    private static final Set<String> APP_TYPES = Set.of("ERP", "WMS_PDA", "DRIVER", "ALL");
+    private static final Set<String> APP_TYPES = Set.of("ERP", "WMS_PDA", "DRIVER", "SALES_APP", "ALL");
 
     private final JdbcTemplate jdbc;
     private final OperationLogService opLog;
@@ -388,7 +388,7 @@ public class RbacRoleAdminController {
     private String normalizeAppType(String appType) {
         if (appType.isBlank()) return "ERP";
         if (!APP_TYPES.contains(appType)) {
-            throw new IllegalArgumentException("适用端只能是 ERP/WMS_PDA/DRIVER/ALL");
+            throw new IllegalArgumentException("适用端只能是 ERP/WMS_PDA/DRIVER/SALES_APP/ALL");
         }
         return appType;
     }

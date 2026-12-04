@@ -213,9 +213,9 @@ public class CustomerAccountService {
 
         // 1) 账户行：在册客户全量补齐（单客户时只补该客户）
         if (onlyCode.isEmpty()) {
-            jdbc.update("MERGE INTO fin_customer_account (customer_code,customer_name,salesman,channel_type,"
+            jdbc.update("MERGE INTO fin_customer_account (customer_code,customer_name,salesman,salesman_code,channel_type,"
                     + "route_line,ar_balance,advance_balance,version,created_at,updated_at) KEY(customer_code) "
-                    + "SELECT customer_code,customer_name,salesman,channel_type,route_line,0,0,0,"
+                    + "SELECT customer_code,customer_name,salesman,salesman_code,channel_type,route_line,0,0,0,"
                     + "CURRENT_TIMESTAMP,CURRENT_TIMESTAMP FROM base_customer WHERE customer_code IS NOT NULL");
         } else {
             ensureAccount(onlyCode);
@@ -731,6 +731,72 @@ public class CustomerAccountService {
         writeBackFormingStatus(arNo, received, status);
     }
 
+    // ==================== 应收形成在线流水 ====================
+
+    /**
+     * 应收形成后立即写客户账户流水。调用方必须先在同一事务插入 fin_ar；
+     * 幂等键与历史数据修复完全一致（AR:&lt;arNo&gt;），后续 repair 不会双补。
+     */
+    @Transactional
+    public void postArForming(String arNo) {
+        List<Map<String, Object>> rows = TmsUtil.queryCamel(jdbc,
+                "SELECT ar_id, ar_no, source_bill, customer, salesman, ar_amount, received_amount, "
+                        + "unreceived_amount, due_date, created_at FROM fin_ar WHERE ar_no=?", arNo);
+        if (rows.isEmpty()) {
+            throw new IllegalArgumentException("应收单不存在，无法生成客户账户形成流水：" + arNo);
+        }
+        Map<String, Object> ar = rows.get(0);
+        String code = resolveArCustomerCode(ar);
+        ensureAccount(code);
+        lockAccount(code);
+        String bizKey = "AR:" + arNo;
+        Integer existing = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM fin_customer_account_flow WHERE biz_key=?", Integer.class, bizKey);
+        if (existing != null && existing > 0) {
+            return;
+        }
+        // 不捕获写入异常：流水失败必须让调用方的应收及来源单据事务一起回滚。
+        writeFlow(buildFormingFlowLine(ar, code, bizKey));
+    }
+
+    /**
+     * 未结算应收撤销前，删除其形成流水并重排余额链；fin_ar 由调用方随后在同一事务删除。
+     * 这是“流水只增不删”的唯一例外。任何已收金额、核销真值或下游结算流水都会拒绝撤销。
+     */
+    @Transactional
+    public void deleteArForming(String arNo) {
+        List<Map<String, Object>> rows = TmsUtil.queryCamel(jdbc,
+                "SELECT ar_no, source_bill, customer, received_amount FROM fin_ar WHERE ar_no=?", arNo);
+        if (rows.isEmpty()) {
+            throw new IllegalArgumentException("应收单不存在，无法撤销形成流水：" + arNo);
+        }
+        Map<String, Object> ar = rows.get(0);
+        String code = resolveArCustomerCode(ar);
+        ensureAccount(code);
+        lockAccount(code);
+
+        Integer reconciliations = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM fin_reconcile_record WHERE ar_no=? OR business_no=?",
+                Integer.class, arNo, arNo);
+        Integer downstreamFlows = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM fin_customer_account_flow WHERE ar_no=? AND biz_type NOT IN "
+                        + "('AR_SIGN','AR_RETURN','AR_EXPENSE','AR_OPENING')",
+                Integer.class, arNo);
+        if (nz(TmsUtil.toBd(ar.get("receivedAmount"))).signum() != 0
+                || (reconciliations != null && reconciliations > 0)
+                || (downstreamFlows != null && downstreamFlows > 0)) {
+            throw new IllegalArgumentException("应收 " + arNo
+                    + " 已有收款记录或核销记录，不能撤销应收及形成流水；请先撤销相关收款或核销");
+        }
+
+        jdbc.update("DELETE FROM fin_customer_account_flow WHERE biz_key=? AND account_type='AR' "
+                        + "AND biz_type IN ('AR_SIGN','AR_RETURN','AR_EXPENSE','AR_OPENING')",
+                "AR:" + arNo);
+        BigDecimal end = rebuildChain(code, CustomerAccountConst.ACCOUNT_AR);
+        jdbc.update("UPDATE fin_customer_account SET ar_balance=?, updated_at=CURRENT_TIMESTAMP "
+                + "WHERE customer_code=?", end, code);
+    }
+
     // ==================== M3：应收结算现金部分在线流水 ====================
 
     /** 现金/银行结算 AR 行参数（对应一笔 fin_reconcile_record 核销记录）。 */
@@ -855,9 +921,9 @@ public class CustomerAccountService {
         }
         // 注意：MERGE 对已存在行会用 SET/VALUES 覆盖余额，绝不能把余额列写成 0，
         // 否则在线预收流水会把账户上已有的应收/预收余额清零。已存在行必须回填自身余额。
-        jdbc.update("MERGE INTO fin_customer_account (customer_code,customer_name,salesman,channel_type,"
+        jdbc.update("MERGE INTO fin_customer_account (customer_code,customer_name,salesman,salesman_code,channel_type,"
                 + "route_line,ar_balance,advance_balance,version,created_at,updated_at) KEY(customer_code) "
-                + "SELECT c.customer_code,c.customer_name,c.salesman,c.channel_type,c.route_line,"
+                + "SELECT c.customer_code,c.customer_name,c.salesman,c.salesman_code,c.channel_type,c.route_line,"
                 + "COALESCE(a.ar_balance,0),COALESCE(a.advance_balance,0),COALESCE(a.version,0),"
                 + "CURRENT_TIMESTAMP,CURRENT_TIMESTAMP FROM base_customer c "
                 + "LEFT JOIN fin_customer_account a ON a.customer_code=c.customer_code "
@@ -988,8 +1054,8 @@ public class CustomerAccountService {
         return list.get(0).trim();
     }
 
-    /** 修复补缺：从 fin_ar 行插入形成流水（口径与 V124 第 6.1 节一致）。 */
-    private void insertFormingFlowFromAr(Map<String, Object> ar, String code, String bizKey) {
+    /** 在线形成与历史修复共用同一字段、类型、摘要和结算状态口径。 */
+    private CustomerAccountFlowLine buildFormingFlowLine(Map<String, Object> ar, String code, String bizKey) {
         String sourceBill = TmsUtil.str(ar.get("sourceBill"));
         String bizType = CustomerAccountConst.AR_SIGN;
         if (sourceBill.startsWith("QCAR-")) {
@@ -1020,18 +1086,37 @@ public class CustomerAccountService {
             case CustomerAccountConst.AR_EXPENSE -> summary = "费用挂账 " + sourceBill;
             default -> summary = "订单出库签收 " + sourceBill;
         }
+        CustomerAccountFlowLine line = new CustomerAccountFlowLine(
+                CustomerAccountConst.ACCOUNT_AR, bizType, code, TmsUtil.str(ar.get("customer")), bizKey);
+        line.setIncreaseAmount(arAmount);
+        line.setDecreaseAmount(BigDecimal.ZERO);
+        line.setSettleStatus(status);
+        line.setSettledAmount(received);
+        line.setArNo(TmsUtil.str(ar.get("arNo")));
+        line.setSourceBill(sourceBill);
+        line.setOrderNo(orderNo.isEmpty() ? null : orderNo);
+        line.setDeliveryNo(sourceBill);
+        line.setPostDate(occurred.toLocalDate());
+        line.setOccurredAt(occurred);
+        line.setSummary(summary);
+        line.setRed(arAmount.signum() < 0);
+        return line;
+    }
+
+    /** 修复补缺：从 fin_ar 行插入形成流水，余额由随后 rebuildChain 统一重排。 */
+    private void insertFormingFlowFromAr(Map<String, Object> ar, String code, String bizKey) {
+        CustomerAccountFlowLine line = buildFormingFlowLine(ar, code, bizKey);
         jdbc.update("INSERT INTO fin_customer_account_flow (flow_id,customer_code,customer_name,account_type,"
                         + "biz_type,increase_amount,decrease_amount,balance_after,settle_status,settled_amount,"
                         + "ar_no,source_bill,order_no,delivery_no,post_date,occurred_at,summary,is_red,"
                         + "reverse_status,biz_key,created_at) SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,"
                         + "CURRENT_TIMESTAMP WHERE NOT EXISTS (SELECT 1 FROM fin_customer_account_flow WHERE biz_key=?)",
-                TmsUtil.uuid("CAF"), code, TmsUtil.str(ar.get("customer")),
-                CustomerAccountConst.ACCOUNT_AR, bizType, arAmount, BigDecimal.ZERO, null,
-                status, received, TmsUtil.str(ar.get("arNo")), sourceBill,
-                orderNo.isEmpty() ? null : orderNo, sourceBill,
-                java.sql.Date.valueOf(occurred.toLocalDate()), Timestamp.valueOf(occurred), summary,
-                arAmount.signum() < 0 ? "Y" : "N", CustomerAccountConst.REVERSE_NORMAL, bizKey, bizKey);
-        // balance_after 由随后调用的 rebuildChain 统一重排
+                TmsUtil.uuid("CAF"), line.getCustomerCode(), line.getCustomerName(),
+                line.getAccountType(), line.getBizType(), line.getIncreaseAmount(), line.getDecreaseAmount(), null,
+                line.getSettleStatus(), line.getSettledAmount(), line.getArNo(), line.getSourceBill(),
+                line.getOrderNo(), line.getDeliveryNo(), java.sql.Date.valueOf(line.getPostDate()),
+                Timestamp.valueOf(line.getOccurredAt()), line.getSummary(), line.isRed() ? "Y" : "N",
+                CustomerAccountConst.REVERSE_NORMAL, line.getBizKey(), line.getBizKey());
     }
 
     /** 修复补缺：从核销记录插入结算流水（口径与 V124 第 6.2 节一致）。 */
@@ -1073,10 +1158,11 @@ public class CustomerAccountService {
                 + "customer_name=COALESCE((SELECT customer_name FROM base_customer WHERE customer_code=?),"
                 + "customer_name), "
                 + "salesman=(SELECT salesman FROM base_customer WHERE customer_code=?), "
+                + "salesman_code=(SELECT salesman_code FROM base_customer WHERE customer_code=?), "
                 + "channel_type=(SELECT channel_type FROM base_customer WHERE customer_code=?), "
                 + "route_line=(SELECT route_line FROM base_customer WHERE customer_code=?), "
                 + "updated_at=CURRENT_TIMESTAMP WHERE customer_code=?",
-                customerCode, customerCode, customerCode, customerCode, customerCode);
+                customerCode, customerCode, customerCode, customerCode, customerCode, customerCode);
     }
 
     private static BigDecimal nz(BigDecimal v) {

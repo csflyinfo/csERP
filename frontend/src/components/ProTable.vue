@@ -175,4 +175,17 @@ thead th { position: sticky; top: 0; z-index: 2; user-select: none; }
 .th-fixed-last, .td-fixed-last { box-shadow: 2px 0 6px -2px rgba(0, 0, 0, 0.12); }
 .tablebox tbody tr:hover .td-fixed,
 .tablebox tbody tr:hover .checkbox-td { background: #f5f7fa !important; }
+
+/* 窄屏保留全部分页控件，空间不足时换行，避免固定 38px 高度裁切按钮文字。 */
+@media (max-width: 520px) {
+  .toolbar { height: auto; min-height: 36px; flex-wrap: wrap; padding: 6px 8px; }
+  .toolbar > b { margin-right: auto; }
+  .toolbar > .spacer { display: none; }
+  .pager {
+    height: auto; min-height: 38px; flex-wrap: wrap; justify-content: flex-start;
+    gap: 6px; padding: 6px 8px;
+  }
+  .pager > span, .pager > .btn, .pager > select { flex: 0 0 auto; white-space: nowrap; }
+  .pager > .btn { padding: 0 8px; }
+}
 </style>

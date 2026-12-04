@@ -126,8 +126,8 @@ public abstract class AbstractSalesSummaryDefinition implements ReportDefinition
                     groupBy.append("d.brand_name, ");
                 }
                 case "salesman" -> {
-                    select.append("       d.salesman AS salesman,\n");
-                    groupBy.append("d.salesman, ");
+                    select.append("       MAX(d.salesman) AS salesman,\n");
+                    groupBy.append("d.salesman_code, ");
                 }
                 case "storage" -> {
                     select.append("       d.storage_property AS storage_property,\n");

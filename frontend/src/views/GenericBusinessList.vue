@@ -24,6 +24,7 @@ import OperationLogDetailDrawer from '../components/OperationLogDetailDrawer.vue
 import ImportDialog from '../components/ImportDialog.vue'
 import { IMPORT_PRESETS, MODULE_DEFAULT_IMPORT, MODULE_IMPORT_MENU } from '../importPresets.js'
 import { get, post, upload, downloadBlob, getBlob, saveBlobFile, saveTextFile } from '../api/client.js'
+import { salesReceiptConfirmNonCash, salesReceiptCancel } from '../api/sales-handover.js'
 import { getDict } from '../utils/dictionary.js'
 import { useRbac } from '../composables/useRbac.js'
 import { useColumnSettings } from '../composables/useColumnSettings.js'
@@ -36,7 +37,17 @@ import * as XLSX from 'xlsx'
 const route = useRoute()
 const router = useRouter()
 const moduleCode = computed(() => route.meta?.module || '')
-const config = computed(() => moduleConfigs[moduleCode.value] || {})
+const apiModuleCode = computed(() => route.meta?.apiModule || moduleCode.value)
+const config = computed(() => {
+  const base = moduleConfigs[moduleCode.value] || {}
+  if (route.meta?.apiModule !== 'salesReceiptConfirm') return base
+  return {
+    ...base,
+    title: '销售收款到账确认',
+    desc: '仅显示业务员 APP 收款；非现金待确认单可确认到账，现金请走业务员现金交账',
+    filters: (base.filters || []).filter(item => item?.label !== '业务来源'),
+  }
+})
 // PRD-28 卡片6：功能点/敏感字段权限由登录用户真实权限集驱动（stores/perm.js），超管仅在服务端短路。
 // 绑定当前路由模块：actionHidden 供 v-action-perms 容器指令，guard 供写操作函数入口闸门。
 const { canViewColumn, actionHidden, guard } = useRbac(moduleCode)
@@ -156,6 +167,117 @@ function openReceiptDrawer(row = null) {
   receiptDrawerMode.value = row ? 'edit' : 'add'
   receiptEditData.value = row
   showReceiptDrawer.value = true
+}
+
+// ===== SALES_APP 非现金收款「确认到账」（fin.sales_receipt.confirm）=====
+// 列表已返回 sales_app_status / payment_method，按钮只对待确认非现金收款显示；
+// 点击后仍用 /receipt/detail 复核真实状态，服务端确认接口作最终裁决。
+const confirmReceiptOpen = ref(false)
+const confirmReceiptChecking = ref(false)
+const confirmReceiptSubmitting = ref(false)
+const confirmReceiptRow = ref(null)     // 列表行（_raw 含 receiptNo 等）
+const confirmReceiptDetail = ref(null)  // /finance/receipt/detail 全字段
+
+function paymentMethodText(m) {
+  return ({ CASH: '现金', WECHAT: '微信', ALIPAY: '支付宝', BANK: '银行转账' })[m] || m || '-'
+}
+
+async function openConfirmReceipt(row) {
+  const raw = row?._raw || {}
+  // 列表层候选门（详情层再复核）：SALES_APP 应收结算收款、财务待审核
+  if (raw.businessSource !== 'SALES_APP' || raw.receiptType !== 'SETTLE'
+      || raw.counterpartyType !== 'CUSTOMER' || raw.status !== 'PENDING') {
+    show('该收款单不属于业务员待确认到账范围')
+    return
+  }
+  confirmReceiptRow.value = row
+  confirmReceiptOpen.value = true
+  confirmReceiptChecking.value = true
+  confirmReceiptDetail.value = null
+  try {
+    const detail = await post(moduleApis[apiModuleCode.value].detail, { receiptId: raw.receiptId || raw.receiptNo })
+    const appStatus = detail?.salesAppStatus || ''
+    const payMethod = detail?.paymentMethod || ''
+    if (detail?.businessSource !== 'SALES_APP' || detail?.receiptType !== 'SETTLE'
+        || detail?.counterpartyType !== 'CUSTOMER' || detail?.status !== 'PENDING') {
+      show(`收款单 ${raw.receiptNo} 不属于业务员应收结算确认范围`); confirmReceiptOpen.value = false; return
+    }
+    if (payMethod === 'CASH') {
+      show(`收款单 ${raw.receiptNo} 是现金收款，必须先由业务员交账，不能直接确认到账`); confirmReceiptOpen.value = false; return
+    }
+    if (appStatus !== 'PENDING_CONFIRM') {
+      const text = ({ PENDING_HANDOVER: '已登记·待交账', PENDING_HANDOVER_CONFIRM: '已交账·待财务确认', RECONCILED: '已核销', VOID: '已作废' })[appStatus] || appStatus || '未知'
+      show(`收款单 ${raw.receiptNo} 当前为「${text}」，不可确认到账`); confirmReceiptOpen.value = false; return
+    }
+    confirmReceiptDetail.value = detail
+  } catch (e) {
+    show('核对收款单状态失败：' + (e.message || ''))
+    confirmReceiptOpen.value = false
+  } finally {
+    confirmReceiptChecking.value = false
+  }
+}
+
+async function submitConfirmReceipt() {
+  const receiptNo = confirmReceiptRow.value?._raw?.receiptNo || confirmReceiptDetail.value?.receiptNo
+  if (!receiptNo) { show('缺少收款单号'); return }
+  confirmReceiptSubmitting.value = true
+  try {
+    const result = await salesReceiptConfirmNonCash(receiptNo)
+    show(`收款单 ${receiptNo} 已确认到账${result?.verifiedAmount ? `，核销金额 ${Number(result.verifiedAmount).toFixed(2)} 元` : ''}，已按登记时 AR 分配写入资金流水与客户账户流水`)
+    confirmReceiptOpen.value = false
+    await loadRows()
+  } catch (e) {
+    show('确认到账失败：' + (e.message || ''))
+  } finally {
+    confirmReceiptSubmitting.value = false
+  }
+}
+
+// ===== SALES_APP 业务员收款「撤销/作废」（fin.sales_receipt.cancel）=====
+// 列表层候选门：SALES_APP 应收结算收款、财务待审核、业务员状态为待处理（现金未交账 / 非现金待确认）。
+// 交账中（PENDING_HANDOVER_CONFIRM）必须先由财务驳回交账，故不显示撤销入口；
+// 已确认/已核销/已作废一律无撤销按钮。服务端按当前身份同规则复核并释放本单应收结算锁。
+const cancelReceiptOpen = ref(false)
+const cancelReceiptSubmitting = ref(false)
+const cancelReceiptRow = ref(null)     // 列表行（_raw 含 receiptNo 等）
+const cancelReceiptReason = ref('')
+
+function isSalesAppCancellable(raw) {
+  return raw?.businessSource === 'SALES_APP' && raw?.receiptType === 'SETTLE'
+      && raw?.counterpartyType === 'CUSTOMER' && raw?.status === 'PENDING'
+      && (raw?.salesAppStatus === 'PENDING_HANDOVER' || raw?.salesAppStatus === 'PENDING_CONFIRM')
+}
+
+function openCancelReceipt(row) {
+  const raw = row?._raw || {}
+  if (!isSalesAppCancellable(raw)) {
+    show('该收款单不属于业务员待处理撤销范围（交账中的须先由财务驳回交账）')
+    return
+  }
+  cancelReceiptRow.value = row
+  cancelReceiptReason.value = ''
+  cancelReceiptOpen.value = true
+}
+
+async function submitCancelReceipt() {
+  const receiptNo = cancelReceiptRow.value?._raw?.receiptNo
+  const reason = cancelReceiptReason.value.trim()
+  if (!receiptNo) { show('缺少收款单号'); return }
+  if (!reason) { show('请填写撤销原因'); return }
+  if (reason.length > 500) { show('撤销原因不能超过 500 字'); return }
+  cancelReceiptSubmitting.value = true
+  try {
+    const result = await salesReceiptCancel(receiptNo, reason)
+    const already = result?.alreadyCancelled ? '（该单此前已撤销，本次为重复操作）' : ''
+    show(`收款单 ${receiptNo} 已撤销作废${already}，释放应收结算锁 ${result?.unlockedCount ?? 0} 笔`)
+    cancelReceiptOpen.value = false
+    await loadRows()
+  } catch (e) {
+    show('撤销失败：' + (e.message || ''))
+  } finally {
+    cancelReceiptSubmitting.value = false
+  }
 }
 
 // ===== 调拨抽屉 =====
@@ -1024,7 +1146,7 @@ function buildRow(values = config.value.row || []) {
 }
 
 async function loadRows() {
-  const api = moduleApis[moduleCode.value]
+  const api = moduleApis[apiModuleCode.value]
   if (!api?.page) {
     tableRows.value = []
     total.value = 0
@@ -1582,7 +1704,7 @@ function valueByTitle(title, row = selectedRow.value) {
 }
 
 async function saveForm() {
-  const api = moduleApis[moduleCode.value]
+  const api = moduleApis[apiModuleCode.value]
   const endpoint = dialog.value?.title?.includes('编辑') && api?.update ? api.update : api?.save
   if (endpoint) {
     try {
@@ -1602,7 +1724,7 @@ async function saveForm() {
 
 async function confirmAction() {
   const action = dialog.value?.title || '操作'
-  const api = moduleApis[moduleCode.value]
+  const api = moduleApis[apiModuleCode.value]
   const endpoint = resolveEndpoint(api, action)
   if (endpoint) {
     try {
@@ -1650,7 +1772,7 @@ function resolveEndpoint(api, action) {
 }
 
 async function openDetail(action, row) {
-  const api = moduleApis[moduleCode.value]
+  const api = moduleApis[apiModuleCode.value]
   detailData.value = null
   if (api?.detail && row?.c0) {
     try {
@@ -1784,7 +1906,7 @@ async function manualCleanup() {
 
 // 操作/登录日志导出：后端按筛选返回 JSON（上限 5000），前端转 CSV 下载
 async function exportLogCsv() {
-  const api = moduleApis[moduleCode.value]
+  const api = moduleApis[apiModuleCode.value]
   if (!api?.exportJson) { show('该日志暂不支持导出'); return }
   try {
     const rows = await post(api.exportJson, { pageNo: 1, pageSize: 5000, filters: { ...queryFilters.value } })
@@ -1855,7 +1977,7 @@ async function uploadImport() {
       show(`${config.value.title}导入失败：${error.message}`)
     }
   } else {
-    const api = moduleApis[moduleCode.value]
+    const api = moduleApis[apiModuleCode.value]
     if (api?.import) {
       try {
         const result = await post(api.import, { ...buildPayload(), taskName: `${config.value.title}导入任务`, fileName: `${config.value.title}导入模板.xlsx` })
@@ -1902,7 +2024,7 @@ function togglePriceGroupItemView() {
 }
 
 async function exportCurrentModuleXlsx() {
-  const api = moduleApis[moduleCode.value]
+  const api = moduleApis[apiModuleCode.value]
   if (!api?.page) { show(`${config.value.title}暂不支持导出`); return }
   // 拉一次 10000 条（PRD F4 上限）
   const data = await post(api.page, { pageNo: 1, pageSize: 10000, filters: { ...queryFilters.value } })
@@ -2582,7 +2704,7 @@ async function handleAction(action, row = null) {
 
   // 费用单：走 ExpenseDrawer
   if (moduleCode.value === 'financeExpense') {
-    const api = moduleApis[moduleCode.value]
+    const api = moduleApis[apiModuleCode.value]
     if (/新建|编辑/.test(actionStr)) { openExpenseDrawer(row); return }
     if (/审核/.test(actionStr)) { handleAuditAction(api, row); return }
     if (/删除/.test(actionStr)) { handleExpenseDelete(row); return }
@@ -2591,9 +2713,11 @@ async function handleAction(action, row = null) {
 
   // 收款单 / 付款单：走 ReceiptDrawer
   if (moduleCode.value === 'receiptPayment' || moduleCode.value === 'paymentModule') {
-    const api = moduleApis[moduleCode.value]
+    const api = moduleApis[apiModuleCode.value]
     if (actionStr === '批量审核') { batchAuditReceipt(); return }
     if (actionStr === '核销') { openReconcileDialog(row); return }
+    // SALES_APP 非现金收款到账确认（行内按钮直调 openConfirmReceipt，此处兜底工具栏入口）
+    if (actionStr === '确认到账') { openConfirmReceipt(row); return }
     if (/新建|编辑/.test(actionStr)) { openReceiptDrawer(row); return }
     // 必须先判「取消审核」：'取消审核' 也匹配 /审核/，顺序反了会把反审核误送审核接口
     if (/取消审核/.test(actionStr)) { handleCancelAuditAction(api, row); return }
@@ -2602,7 +2726,7 @@ async function handleAction(action, row = null) {
   }
   // 客户/供应商对账单
   if (moduleCode.value === 'customerStatement' || moduleCode.value === 'supplierStatement') {
-    const api = moduleApis[moduleCode.value]
+    const api = moduleApis[apiModuleCode.value]
     if (/新建|编辑/.test(actionStr)) { openStatementDrawer(row); return }
     if (/审核/.test(actionStr)) { handleAuditAction(api, row); return }
     if (/删除/.test(actionStr)) { handleStatementDelete(api, row); return }
@@ -2685,7 +2809,7 @@ async function handleAction(action, row = null) {
       }
       return
     }
-    const api = moduleApis[moduleCode.value]
+    const api = moduleApis[apiModuleCode.value]
     if (api?.download) {
       try {
         const result = await post(api.download, buildPayload())
@@ -3633,9 +3757,42 @@ onUnmounted(() => document.removeEventListener('click', onDocClick))
                 <button class="link link-btn" @click="handleAction('查看', row)">查看</button>
               </template>
             </template>
+            <!-- 收款单：SALES_APP 只允许受控确认；其他单据沿用通用状态化操作。 -->
+            <template v-else-if="moduleCode === 'receiptPayment'">
+              <template v-if="row._raw?.businessSource === 'SALES_APP'">
+                <button class="link link-btn" @click="handleAction('查看', row)">查看</button>
+                <button v-if="(row._raw?.status === 'PENDING' || row._raw?.statusText === '待审核')
+                              && row._raw?.receiptType === 'SETTLE'
+                              && row._raw?.counterpartyType === 'CUSTOMER'
+                              && row._raw?.salesAppStatus === 'PENDING_CONFIRM'
+                              && row._raw?.paymentMethod && row._raw?.paymentMethod !== 'CASH'"
+                        class="link link-btn primary-link" v-permission="'fin.sales_receipt.confirm'"
+                        @click="openConfirmReceipt(row)">确认到账</button>
+                <!-- 撤销：现金未交账 / 非现金待确认；交账中与已确认/已核销不显示入口 -->
+                <button v-if="isSalesAppCancellable(row._raw)" class="link link-btn danger-link"
+                        v-permission="'fin.sales_receipt.cancel'"
+                        @click="openCancelReceipt(row)">撤销</button>
+              </template>
+              <template v-else-if="row._raw?.status === 'PENDING' || row._raw?.statusText === '待审核'">
+                <button class="link link-btn" @click="handleAction('编辑', row)">编辑</button>
+                <button class="link link-btn" @click="handleAction('审核', row)">审核</button>
+                <button class="link link-btn danger-link" @click="handleAction('删除', row)">删除</button>
+              </template>
+              <template v-else-if="row._raw?.status === 'APPROVED' || row._raw?.statusText === '已审核'">
+                <button class="link link-btn" @click="handleAction('核销', row)">核销</button>
+                <button class="link link-btn" @click="handleAction('取消审核', row)">取消审核</button>
+              </template>
+              <template v-else>
+                <button class="link link-btn" @click="handleAction('查看', row)">查看</button>
+              </template>
+            </template>
             <template v-else-if="isBaseModule">
-              <!-- 系统默认记录：不允许编辑/删除，仅显示只读标记 -->
-              <span v-if="row._raw && row._raw.isSystem" class="link" style="color:#999">系统默认</span>
+              <!-- 系统默认记录仍禁止删除；内置资金账户仅开放受控 APP 配置 -->
+              <template v-if="row._raw && row._raw.isSystem">
+                <span class="link" style="color:#999">系统默认</span>
+                <button v-if="moduleCode === 'fundAccount'" class="link link-btn"
+                        @click="handleAction('编辑', row)">APP配置</button>
+              </template>
               <template v-else>
                 <button class="link link-btn" @click="handleAction('编辑', row)">编辑</button>
                 <button class="link link-btn danger-link" @click="handleAction('删除', row)">删除</button>
@@ -3758,6 +3915,72 @@ onUnmounted(() => document.removeEventListener('click', onDocClick))
               <button class="btn" @click="showQuickExpenseDialog = false">取消</button>
               <button class="btn primary" @click="confirmQuickExpense" :disabled="quickExpenseSaving">确认创建并审核</button>
             </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- SALES_APP 业务员收款「撤销/作废」（fin.sales_receipt.cancel）：原因必填，重复撤销幂等 -->
+      <div v-if="cancelReceiptOpen" class="modal-lite" @click.self="cancelReceiptOpen = false">
+        <div class="modal-lite-box" style="width:min(480px,94vw)">
+          <div class="modal-lite-head">
+            <b>撤销收款</b>
+            <button class="btn" @click="cancelReceiptOpen = false">关闭</button>
+          </div>
+          <div class="modal-lite-body">
+            <p>撤销业务员收款单 <b>{{ cancelReceiptRow?._raw?.receiptNo }}</b>？</p>
+            <div class="warn-line">
+              仅未审核、未入账、无资金/核销且处于待处理状态的收款可撤销；撤销后
+              <b>作废该收款单并释放其占用的应收结算锁</b>。交账中的收款须先由财务驳回交账。
+            </div>
+            <div class="grid4" style="margin-top:10px">
+              <div class="fi"><label>客户</label><input :value="cancelReceiptRow?._raw?.counterpartyName || '-'" readonly /></div>
+              <div class="fi"><label>收款金额</label><input :value="Number(cancelReceiptRow?._raw?.totalAmount || 0).toFixed(2)" readonly /></div>
+              <div class="fi"><label>收款方式</label><input :value="paymentMethodText(cancelReceiptRow?._raw?.paymentMethod)" readonly /></div>
+              <div class="fi"><label>业务员</label><input :value="cancelReceiptRow?._raw?.salesman || '-'" readonly /></div>
+            </div>
+            <div class="fi" style="margin-top:10px">
+              <label>撤销原因（必填）</label>
+              <textarea v-model="cancelReceiptReason" rows="3" maxlength="500"
+                        placeholder="请说明撤销原因，将写入操作日志与收款单" />
+            </div>
+          </div>
+          <div class="modal-lite-foot">
+            <button class="btn" @click="cancelReceiptOpen = false">取消</button>
+            <button class="btn danger" :disabled="cancelReceiptSubmitting" @click="submitCancelReceipt">
+              {{ cancelReceiptSubmitting ? '撤销中...' : '确认撤销' }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- SALES_APP 非现金收款「确认到账」（fin.sales_receipt.confirm）：先经 /receipt/detail 复核真实状态 -->
+      <div v-if="confirmReceiptOpen" class="modal-lite" @click.self="confirmReceiptOpen = false">
+        <div class="modal-lite-box" style="width:min(480px,94vw)">
+          <div class="modal-lite-head">
+            <b>确认到账</b>
+            <button class="btn" @click="confirmReceiptOpen = false">关闭</button>
+          </div>
+          <div class="modal-lite-body">
+            <div v-if="confirmReceiptChecking" class="tips-inline"><span>正在核对收款单状态...</span></div>
+            <template v-else>
+              <p>确认业务员收款单 <b>{{ confirmReceiptDetail?.receiptNo }}</b> 已到账？</p>
+              <div class="warn-line">
+                确认后将<b>严格按登记时的应收分配</b>审核核销该收款单，写入<b>资金流水与客户账户流水</b>，
+                并解锁对应应收占用。<b>该操作不可撤销</b>，请先核对收款金额与客户信息。
+              </div>
+              <div class="grid4 receipt-confirm-grid" style="margin-top:10px">
+                <div class="fi"><label>客户</label><input :value="confirmReceiptDetail?.counterpartyName || '-'" readonly /></div>
+                <div class="fi"><label>收款金额</label><input :value="Number(confirmReceiptDetail?.totalAmount || 0).toFixed(2)" readonly /></div>
+                <div class="fi"><label>收款方式</label><input :value="paymentMethodText(confirmReceiptDetail?.paymentMethod)" readonly /></div>
+                <div class="fi"><label>收款账户</label><input :value="confirmReceiptDetail?.fundAccount || '-'" readonly /></div>
+              </div>
+            </template>
+          </div>
+          <div class="modal-lite-foot">
+            <button class="btn" @click="confirmReceiptOpen = false">取消</button>
+            <button class="btn primary" :disabled="confirmReceiptSubmitting || confirmReceiptChecking" @click="submitConfirmReceipt">
+              {{ confirmReceiptSubmitting ? '确认中...' : '确认到账' }}
+            </button>
           </div>
         </div>
       </div>
@@ -4062,4 +4285,24 @@ onUnmounted(() => document.removeEventListener('click', onDocClick))
   font-size: 12px;
 }
 .fly-batch-bar .btn-text:hover { color: #666; }
+
+/* SALES_APP 非现金收款「确认到账」警示框 */
+.warn-line {
+  margin-top: 8px;
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: #b7791f;
+  background: #fff8e6;
+  border: 1px solid #ffe1a8;
+  border-radius: 6px;
+}
+.warn-line b { color: #d46b08; }
+/* 480px 确认框不能沿用全局四列 + 138px 输入框最小宽度，否则账户字段被挤出视口。 */
+.receipt-confirm-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.receipt-confirm-grid .fi { min-width: 0; }
+.receipt-confirm-grid .fi input { min-width: 0; }
+@media (max-width: 420px) {
+  .receipt-confirm-grid { grid-template-columns: minmax(0, 1fr); }
+}
 </style>

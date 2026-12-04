@@ -229,9 +229,13 @@ public class WmsOutboundService {
             String customerCode = str(pick(order, "customer_code"));
             String customerName = str(pick(order, "customer"));
 
+            // 波次分配、批次锁、库位锁和拣货数量统一使用基本单位；unit_name 同步显示基本单位。
             List<Map<String, Object>> details = jdbc.queryForList(
-                    "SELECT goods_code, goods_name, unit_name, qty FROM sales_order_detail WHERE order_id = ? ORDER BY detail_id",
-                    orderId);
+                    "SELECT d.goods_code, d.goods_name, COALESCE(NULLIF(g.base_unit,''),d.unit_name) AS unit_name, "
+                            + "CASE WHEN COALESCE(d.base_qty,0)>0 THEN d.base_qty "
+                            + "ELSE d.qty*COALESCE(NULLIF(d.convert_qty,0),1) END AS qty "
+                            + "FROM sales_order_detail d LEFT JOIN base_goods g ON g.goods_code=d.goods_code "
+                            + "WHERE d.order_id=? ORDER BY d.detail_id", orderId);
             for (Map<String, Object> d : details) {
                 String goodsCode = str(pick(d, "goods_code"));
                 BigDecimal need = bd(pick(d, "qty"));

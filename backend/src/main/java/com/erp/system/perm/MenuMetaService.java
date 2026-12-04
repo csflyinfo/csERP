@@ -370,7 +370,7 @@ public class MenuMetaService {
      */
     @Transactional
     public Map<String, Object> createDir(String appType, String newName, String parentId) {
-        if (!"ERP".equals(appType) && !"WMS_PDA".equals(appType) && !"DRIVER".equals(appType)) {
+        if (!Set.of("ERP", "WMS_PDA", "DRIVER", "SALES_APP").contains(appType)) {
             throw new IllegalArgumentException("端标识非法：" + appType);
         }
         String name = newName == null ? "" : newName.trim();

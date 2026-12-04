@@ -182,7 +182,7 @@ public class ExcelController {
                .append("t.paid_amount, t.unpaid_amount, t.outbound_status, t.sign_status, t.status ")
                .append("FROM sales_order t WHERE 1=1");
             dataScope.target().warehouse("t.warehouse").customer("t.customer")
-                    .salesman("t.salesman").creator("t.creator_name")
+                    .salesman("t.salesman", "t.salesman_code").creator("t.creator_name")
                     .goodsLines("t.order_id", "sales_order_detail", "order_id")
                     .build().appendTo(sql, args);
         } else {
@@ -297,6 +297,20 @@ public class ExcelController {
         };
     }
 
+    private String resolveSalesmanCode(String salesman) {
+        if (salesman == null || salesman.isBlank()) return null;
+        List<String> codes = jdbcTemplate.queryForList(
+                "SELECT employee_code FROM base_employee WHERE employee_name = ? "
+                        + "AND COALESCE(status,'NORMAL') = 'NORMAL' AND COALESCE(is_salesman,FALSE) = TRUE",
+                String.class, salesman.trim());
+        if (codes.size() != 1) {
+            throw new IllegalArgumentException(codes.isEmpty()
+                    ? "业务员「" + salesman + "」不存在或非在职业务员"
+                    : "存在多个同名在职业务员「" + salesman + "」，请先按工号整理人员档案");
+        }
+        return codes.get(0);
+    }
+
     private void insertRow(String moduleCode, Map<Integer, String> row) {
         switch (moduleCode) {
             case "goods" -> jdbcTemplate.update(
@@ -304,8 +318,8 @@ public class ExcelController {
                 "G" + System.currentTimeMillis(), row.get(0), row.get(1), row.get(2), row.get(3), row.get(4), row.get(5), row.get(6), parseDecimal(row.get(7)), parseDecimal(row.get(8)), parseDecimal(row.get(9)), row.get(10), parseInt(row.get(11)), row.get(12), parseDecimal(row.get(13)), parseDecimal(row.get(14)), parseDecimal(row.get(15)), row.get(16), row.get(17)
             );
             case "customer" -> jdbcTemplate.update(
-                "INSERT INTO base_customer(customer_id, customer_code, customer_name, channel_type, contact_name, mobile, territory, route_line, salesman, customer_level, account_period_type, cutoff_day, payment_day, credit_limit, invoice_title, tax_no, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'NORMAL')",
-                "C" + System.currentTimeMillis(), row.get(0), row.get(1), row.get(2), row.get(3), row.get(4), row.get(5), row.get(6), row.get(7), row.get(8), row.get(9), row.get(10), row.get(11), parseDecimal(row.get(12)), row.get(13), row.get(14)
+                "INSERT INTO base_customer(customer_id, customer_code, customer_name, channel_type, contact_name, mobile, territory, route_line, salesman, salesman_code, customer_level, account_period_type, cutoff_day, payment_day, credit_limit, invoice_title, tax_no, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'NORMAL')",
+                "C" + System.currentTimeMillis(), row.get(0), row.get(1), row.get(2), row.get(3), row.get(4), row.get(5), row.get(6), row.get(7), row.get(8), resolveSalesmanCode(row.get(8)), row.get(9), row.get(10), row.get(11), parseDecimal(row.get(12)), row.get(13), row.get(14)
             );
             case "supplier" -> jdbcTemplate.update(
                 "INSERT INTO base_supplier(supplier_id, supplier_code, supplier_name, short_name, supplier_type, contact_name, phone, delivery_days, settlement_method, account_period_days, invoice_title, tax_no, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'NORMAL')",

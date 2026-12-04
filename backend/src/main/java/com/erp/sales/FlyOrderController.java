@@ -49,6 +49,7 @@ public class FlyOrderController {
     private final com.erp.report.dws.PurchaseDwsService purchaseDwsService;
     private final com.erp.report.dws.SalesDwsService salesDwsService;
     private final com.erp.report.dws.ReportDimGoodsService dimGoodsService;
+    private final com.erp.finance.account.CustomerAccountService customerAccountService;
 
     public FlyOrderController(JdbcTemplate jdbcTemplate, BillNoGenerator billNoGen,
                               com.erp.system.OperationLogService opLog,
@@ -62,7 +63,8 @@ public class FlyOrderController {
                               SalesReceiptController salesReceiptController,
                               com.erp.report.dws.PurchaseDwsService purchaseDwsService,
                               com.erp.report.dws.SalesDwsService salesDwsService,
-                              com.erp.report.dws.ReportDimGoodsService dimGoodsService) {
+                              com.erp.report.dws.ReportDimGoodsService dimGoodsService,
+                              com.erp.finance.account.CustomerAccountService customerAccountService) {
         this.jdbcTemplate = jdbcTemplate;
         this.billNoGen = billNoGen;
         this.opLog = opLog;
@@ -77,6 +79,7 @@ public class FlyOrderController {
         this.purchaseDwsService = purchaseDwsService;
         this.salesDwsService = salesDwsService;
         this.dimGoodsService = dimGoodsService;
+        this.customerAccountService = customerAccountService;
     }
 
     /** 飞单保存（创建/编辑）时校验商品可销售，首个违规商品抛中文异常。 */
@@ -513,6 +516,7 @@ public class FlyOrderController {
         String customerCode = str(pickCS(fly, "customer_code"));
         String customerName = str(pickCS(fly, "customer_name"));
         String salesman = str(pickCS(fly, "salesman"));
+        String salesmanCode = resolveSalesmanCode(salesman);
         String warehouseCode = str(pickCS(fly, "warehouse_code"));
         String warehouseName = str(pickCS(fly, "warehouse_name"));
         if (warehouseCode.isBlank() || warehouseName.isBlank()) {
@@ -630,12 +634,12 @@ public class FlyOrderController {
         String soNo = billNoGen.nextNo(BillNoGenerator.BillType.SALES_ORDER, "sales_order", "order_no");
 
         jdbcTemplate.update("""
-                INSERT INTO sales_order (order_id, order_no, customer, customer_code, salesman, warehouse,
+                INSERT INTO sales_order (order_id, order_no, customer, customer_code, salesman, salesman_code, warehouse,
                     bill_date, amount, paid_amount, unpaid_amount, outbound_status, status, cost_amount,
                     creator_name, audit_info, remark, biz_type)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '待出库', 'APPROVED', ?, ?, '飞单审核自动生成', ?, 'FLY_DIRECT')
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '待出库', 'APPROVED', ?, ?, '飞单审核自动生成', ?, 'FLY_DIRECT')
                 """,
-                soId, soNo, customerName, customerCode, salesman, warehouseName, effectiveDate,
+                soId, soNo, customerName, customerCode, salesman, salesmanCode, warehouseName, effectiveDate,
                 salesTotal, salesTotal, purchaseTotal,
                 "系统管理员", "飞单 " + str(pickCS(fly, "fly_no")) + " 自动生成");
 
@@ -834,7 +838,12 @@ public class FlyOrderController {
             }
         }
 
-        // 1. 删应收 + 销售发货单（先确认无拒收入库引用；飞单全签收本就不生成 JSRK）
+        // 1. 删应收形成流水 + 应收 + 销售发货单（飞单全签收本就不生成 JSRK）
+        List<String> arNos = jdbcTemplate.queryForList(
+                "SELECT ar_no FROM fin_ar WHERE source_bill = ?", String.class, xsfhNo);
+        for (String arNo : arNos) {
+            customerAccountService.deleteArForming(arNo);
+        }
         jdbcTemplate.update("DELETE FROM fin_ar WHERE source_bill = ?", xsfhNo);
         jdbcTemplate.update(
                 "DELETE FROM sales_receipt_detail WHERE receipt_id IN "
@@ -1120,6 +1129,18 @@ public class FlyOrderController {
             throw new IllegalArgumentException(step + "失败：" + (resp == null ? "无响应" : resp.message()));
         }
         return resp.data();
+    }
+
+    private String resolveSalesmanCode(String salesman) {
+        if (salesman == null || salesman.isBlank()) return null;
+        List<String> codes = jdbcTemplate.queryForList(
+                "SELECT employee_code FROM base_employee WHERE employee_name = ?", String.class, salesman);
+        if (codes.size() != 1) {
+            throw new IllegalArgumentException(codes.isEmpty()
+                    ? "飞单业务员未匹配人员档案，请先核对人员档案"
+                    : "飞单业务员姓名在人员档案中不唯一，请先按工号核对人员档案");
+        }
+        return codes.get(0);
     }
 
     private static String str(Object o) { return o == null ? "" : String.valueOf(o); }

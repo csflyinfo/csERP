@@ -80,7 +80,7 @@ public class RejectInboundController {
     /** 拒收入库单列表/详情共用数据范围目标：仓库/客户/业务员/建档人 + 商品分类/品牌按明细行。 */
     private com.erp.common.security.datascope.DataScopeService.ScopeTarget rejectScopeTarget() {
         return dataScope.target()
-                .warehouse("h.warehouse").customer("h.customer_name").salesman("h.salesman").creator("h.creator_name")
+                .warehouse("h.warehouse").customer("h.customer_name").salesman("h.salesman", "h.salesman_code").creator("h.creator_name")
                 .goodsLines("h.reject_inbound_id", "inv_reject_inbound_detail", "reject_inbound_id");
     }
 
@@ -95,7 +95,8 @@ public class RejectInboundController {
         var scope = rejectScopeTarget().build();
         StringBuilder sql = new StringBuilder("""
                 SELECT h.reject_inbound_id, h.inbound_no, h.source_receipt_no, h.source_outbound_no, h.source_order_no,
-                       h.customer_code, h.customer_name, h.warehouse, h.driver, h.route_line, h.salesman,
+                       h.customer_code, h.customer_name, h.warehouse, h.driver, h.route_line,
+                       h.salesman, h.salesman_code,
                        h.bill_date, h.qty, h.amount, h.cost_amount, h.status, h.stock_updated,
                        h.creator_name, h.audit_user, h.audit_time, h.create_time, h.remark
                 FROM inv_reject_inbound h WHERE 1=1
@@ -275,7 +276,8 @@ public class RejectInboundController {
                     ? str(line.get("remark")) : str(pick(old, "remark"));
 
             BigDecimal amount = qty.multiply(price).setScale(2, RoundingMode.HALF_UP);
-            BigDecimal costAmount = qty.multiply(costPrice).setScale(2, RoundingMode.HALF_UP);
+            BigDecimal baseQty = rejectBaseQty(qty, old, head);
+            BigDecimal costAmount = baseQty.multiply(costPrice).setScale(2, RoundingMode.HALF_UP);
 
             jdbcTemplate.update("""
                     UPDATE inv_reject_inbound_detail
@@ -357,11 +359,12 @@ public class RejectInboundController {
                 throw new IllegalArgumentException("商品 " + goodsName + " 未指定仓库，无法审核");
             }
 
-            BigDecimal costAmount = qty.multiply(costPrice).setScale(2, RoundingMode.HALF_UP);
+            BigDecimal baseQty = rejectBaseQty(qty, d, head);
+            BigDecimal costAmount = baseQty.multiply(costPrice).setScale(2, RoundingMode.HALF_UP);
 
-            // 按原出库成本单价增加库存 + 写入库流水 + 移动加权平均重算成本
+            // 库存和成本都使用基本单位；单据 qty 仍保留箱/瓶等原销售单位数量。
             inventoryCostService.purchaseInbound(goodsCode, goodsName, warehouse, batchNo,
-                    qty, costPrice, inboundNo, productionDate);
+                    baseQty, costPrice, inboundNo, productionDate);
 
             jdbcTemplate.update(
                     "UPDATE inv_reject_inbound_detail SET cost_amount = ? WHERE detail_id = ?",
@@ -425,6 +428,7 @@ public class RejectInboundController {
         for (Map<String, Object> d : details) {
             BigDecimal qty = toBd(pick(d, "qty"));
             if (qty.signum() <= 0) continue;
+            BigDecimal baseQty = rejectBaseQty(qty, d, head);
 
             String goodsCode = str(pick(d, "goods_code"));
             String goodsName = str(pick(d, "goods_name"));
@@ -438,15 +442,15 @@ public class RejectInboundController {
                         FROM inv_batch_stock
                         WHERE goods_code = ? AND warehouse = ? AND batch_no = ?
                         """, BigDecimal.class, goodsCode, warehouse, batchNo));
-                if (qty.compareTo(batchAvailable) > 0) {
+                if (baseQty.compareTo(batchAvailable) > 0) {
                     throw new IllegalArgumentException(
-                            "商品 " + goodsName + "（批次 " + batchNo + "）需扣回 " + plain(qty)
+                            "商品 " + goodsName + "（批次 " + batchNo + "）需扣回基本单位 " + plain(baseQty)
                                     + "，但该批次可用库存仅 " + plain(batchAvailable)
                                     + "，无法反审核。请先处理该批次的后续出库单据。");
                 }
             }
 
-            inventoryCostService.salesOutbound(goodsCode, goodsName, warehouse, batchNo, qty,
+            inventoryCostService.salesOutbound(goodsCode, goodsName, warehouse, batchNo, baseQty,
                     inboundNo + "(反审核)");
         }
 
@@ -477,7 +481,7 @@ public class RejectInboundController {
     public String generateFromReceipt(String receiptId) {
         List<Map<String, Object>> receiptRows = jdbcTemplate.queryForList("""
                 SELECT receipt_id, receipt_no, source_outbound_no, source_order_no,
-                       customer_code, customer_name, warehouse, driver
+                       customer_code, customer_name, warehouse, driver, salesman, salesman_code
                 FROM sales_receipt WHERE receipt_id = ? OR receipt_no = ?
                 """, receiptId, receiptId);
         if (receiptRows.isEmpty()) throw new IllegalArgumentException("销售发货单不存在：" + receiptId);
@@ -504,7 +508,9 @@ public class RejectInboundController {
         // 出库单：拿仓库 / 业务员 / 线路，以及每个商品的批次、生产日期、原出库成本单价
         Map<String, Object> outbound = findOutboundByNo(outboundNo);
         String warehouse = strOrDefault(pick(outbound, "warehouse"), str(pick(receipt, "warehouse")));
-        String salesman = str(pick(outbound, "salesman"));
+        String salesman = strOrDefault(pick(outbound, "salesman"), str(pick(receipt, "salesman")));
+        String salesmanCode = strOrDefault(
+                pick(outbound, "salesman_code"), str(pick(receipt, "salesman_code")));
         String routeLine = str(pick(outbound, "route_line"));
         // 司机优先取发货单快照，发货单没有则回落到出库单
         String driver = strOrDefault(pick(receipt, "driver"), str(pick(outbound, "driver")));
@@ -538,7 +544,9 @@ public class RejectInboundController {
             // 入库数量默认 = 拒收数量，审核前可编辑
             BigDecimal qty = rejectQty;
             BigDecimal amount = qty.multiply(price).setScale(2, RoundingMode.HALF_UP);
-            BigDecimal costAmount = qty.multiply(costPrice).setScale(2, RoundingMode.HALF_UP);
+            BigDecimal baseQty = rejectBaseQty(qty, goodsCode, str(pick(line, "unit_name")),
+                    outboundNo, str(pick(receipt, "source_order_no")));
+            BigDecimal costAmount = baseQty.multiply(costPrice).setScale(2, RoundingMode.HALF_UP);
 
             detailBatch.add(new Object[]{
                     "RJID" + UUID.randomUUID().toString().replace("-", "").substring(0, 12).toUpperCase(),
@@ -560,16 +568,16 @@ public class RejectInboundController {
         jdbcTemplate.update("""
                 INSERT INTO inv_reject_inbound (reject_inbound_id, inbound_no, source_receipt_no,
                     source_outbound_no, source_order_no, customer_code, customer_name, warehouse,
-                    driver, route_line, salesman, bill_date, qty, amount, cost_amount,
+                    driver, route_line, salesman, salesman_code, bill_date, qty, amount, cost_amount,
                     status, stock_updated, creator_name, remark)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', FALSE, '系统', ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', FALSE, '系统', ?)
                 """,
                 headId, inboundNo, receiptNo, emptyToNull(outboundNo),
                 emptyToNull(str(pick(receipt, "source_order_no"))),
                 emptyToNull(str(pick(receipt, "customer_code"))),
                 emptyToNull(str(pick(receipt, "customer_name"))),
                 warehouse, emptyToNull(driver), emptyToNull(routeLine), emptyToNull(salesman),
-                billDate, totalQty, totalAmount, totalCostAmount,
+                emptyToNull(salesmanCode), billDate, totalQty, totalAmount, totalCostAmount,
                 "发货单 " + receiptNo + " 签收拒收自动生成");
 
         jdbcTemplate.batchUpdate("""
@@ -690,6 +698,62 @@ public class RejectInboundController {
     //  工具方法
     // ========================================================================
 
+    /**
+     * 拒收数量按原销售单位展示，库存动作与成本必须换算成基本单位。
+     * 优先使用原出库的实际数量快照，历史缺列时回退原订单换算率，避免商品档案后续改单位影响旧单。
+     */
+    private BigDecimal rejectBaseQty(BigDecimal qty, Map<String, Object> detail, Map<String, Object> head) {
+        return rejectBaseQty(qty, str(pick(detail, "goods_code")), str(pick(detail, "unit_name")),
+                str(pick(head, "source_outbound_no")), str(pick(head, "source_order_no")));
+    }
+
+    private BigDecimal rejectBaseQty(BigDecimal qty, String goodsCode, String unitName,
+                                     String outboundNo, String orderNo) {
+        BigDecimal factor = null;
+        if (outboundNo != null && !outboundNo.isBlank()) {
+            List<Map<String, Object>> rows = jdbcTemplate.queryForList("""
+                    SELECT d.small_unit_qty, d.qty
+                    FROM sales_outbound_detail d
+                    JOIN sales_outbound o ON o.outbound_id = d.outbound_id
+                    WHERE o.outbound_no = ? AND d.goods_code = ? AND d.unit_name = ?
+                      AND COALESCE(d.qty, 0) > 0
+                    ORDER BY d.detail_id
+                    """, outboundNo, goodsCode, unitName);
+            for (Map<String, Object> row : rows) {
+                BigDecimal businessQty = toBd(pick(row, "qty"));
+                BigDecimal baseQty = toBd(pick(row, "small_unit_qty"));
+                if (baseQty.signum() > 0 && businessQty.signum() > 0) {
+                    factor = baseQty.divide(businessQty, 12, RoundingMode.HALF_UP);
+                    break;
+                }
+            }
+        }
+        if (factor == null && orderNo != null && !orderNo.isBlank()) {
+            List<Map<String, Object>> rows = jdbcTemplate.queryForList("""
+                    SELECT d.convert_qty, d.base_qty, d.qty
+                    FROM sales_order_detail d
+                    JOIN sales_order o ON o.order_id = d.order_id
+                    WHERE (o.order_no = ? OR o.order_id = ?)
+                      AND d.goods_code = ? AND d.unit_name = ?
+                    ORDER BY d.detail_id
+                    """, orderNo, orderNo, goodsCode, unitName);
+            for (Map<String, Object> row : rows) {
+                BigDecimal convertQty = toBd(pick(row, "convert_qty"));
+                if (convertQty.signum() > 0) {
+                    factor = convertQty;
+                    break;
+                }
+                BigDecimal businessQty = toBd(pick(row, "qty"));
+                BigDecimal baseQty = toBd(pick(row, "base_qty"));
+                if (baseQty.signum() > 0 && businessQty.signum() > 0) {
+                    factor = baseQty.divide(businessQty, 12, RoundingMode.HALF_UP);
+                    break;
+                }
+            }
+        }
+        return qty.multiply(factor == null ? BigDecimal.ONE : factor);
+    }
+
     private Map<String, Object> findByIdOrNo(String id) {
         List<Map<String, Object>> rows = jdbcTemplate.queryForList(
                 "SELECT * FROM inv_reject_inbound WHERE reject_inbound_id = ? OR inbound_no = ?", id, id);
@@ -700,7 +764,7 @@ public class RejectInboundController {
     private Map<String, Object> findOutboundByNo(String outboundNo) {
         if (outboundNo == null || outboundNo.isBlank()) return Map.of();
         List<Map<String, Object>> rows = jdbcTemplate.queryForList("""
-                SELECT outbound_id, outbound_no, warehouse, salesman, route_line, driver
+                SELECT outbound_id, outbound_no, warehouse, salesman, salesman_code, route_line, driver
                 FROM sales_outbound WHERE outbound_no = ?
                 """, outboundNo);
         return rows.isEmpty() ? Map.of() : rows.get(0);

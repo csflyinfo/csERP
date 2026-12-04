@@ -16,7 +16,7 @@ public class MenuNode {
 
     public enum Type { DIR, PAGE }
 
-    /** 三端标识：ERP / WMS_PDA / DRIVER。 */
+    /** 四端标识：ERP / WMS_PDA / DRIVER / SALES_APP。 */
     private final String appType;
     private final Type type;
     private final String code;

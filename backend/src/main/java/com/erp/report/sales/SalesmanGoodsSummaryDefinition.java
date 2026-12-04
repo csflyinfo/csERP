@@ -68,7 +68,7 @@ public class SalesmanGoodsSummaryDefinition extends AbstractSalesSummaryDefiniti
     @Override
     public Plan build(ReportQueryRequest req) {
         var scope = dataScope.target()
-                .warehouse("d.warehouse").customer("d.customer_name").salesman("d.salesman")
+                .warehouse("d.warehouse").customer("d.customer_name").salesman("d.salesman", "d.salesman_code")
                 .goodsColumn("d.goods_code")
                 .build();
         return buildPlan(req, scope, resolveGroups(req));

@@ -69,6 +69,8 @@ public class DataScopeService {
         String customer;
         String supplier;
         String salesman;
+        /** 业务员编号列；传入后优先按 employee_code，空编号历史行才回退姓名。 */
+        String salesmanCode;
         String owner;
         /** 建档人列（存当前用户姓名），DEFAULT DENY 与「—」维度兜底用，如 so.creator_name。 */
         String creator;
@@ -97,6 +99,11 @@ public class DataScopeService {
         public ScopeTarget customer(String column) { this.customer = column; return this; }
         public ScopeTarget supplier(String column) { this.supplier = column; return this; }
         public ScopeTarget salesman(String column) { this.salesman = column; return this; }
+        public ScopeTarget salesman(String column, String codeColumn) {
+            this.salesman = column;
+            this.salesmanCode = codeColumn;
+            return this;
+        }
         public ScopeTarget owner(String column) { this.owner = column; return this; }
         public ScopeTarget creator(String column) { this.creator = column; return this; }
         public ScopeTarget goodsColumn(String column) { this.goodsColumn = column; return this; }
@@ -205,8 +212,8 @@ public class DataScopeService {
 
         String[] whCols = t.warehouse != null ? new String[] {t.warehouse} : t.warehouseAny;
         if (whCols != null) {
-            // PDA 登录仓强制（§5.3.3-7）
-            if (p.isPda() && p.warehouseId() != null && !p.warehouseId().isBlank()) {
+            // PDA/业务员端登录仓强制（§5.3.3-7）；SALES_APP 与 PDA 一样不得越出 JWT 当前仓。
+            if ((p.isPda() || p.isSalesApp()) && p.warehouseId() != null && !p.warehouseId().isBlank()) {
                 List<String> ors = new ArrayList<>();
                 for (String col : whCols) {
                     ors.add(col + " IN (SELECT warehouse_name FROM base_warehouse WHERE warehouse_id = ?)");
@@ -241,7 +248,7 @@ public class DataScopeService {
                     r.dims.get("SUPPLIER"), predicates, params);
         }
         if (t.salesman != null) {
-            appendSalesmanDim(t.salesman, r.dims.get("SALESMAN"), predicates, params);
+            appendSalesmanDim(t.salesman, t.salesmanCode, r.dims.get("SALESMAN"), predicates, params);
         }
         if (t.owner != null) {
             appendOwnerDim(t.owner, r.dims.get("OWNER"), predicates, params);
@@ -356,13 +363,15 @@ public class DataScopeService {
             params.addAll(dim.ids);
         }
         if (dim.self) {
-            String empName = currentEmployeeName(p);
-            if (empName == null) {
+            EmployeeRef employee = currentEmployee(p);
+            if (employee == null) {
                 predicates.add("1=0"); // 未绑定员工的账号配 SELF：fail-closed
                 return true;
             }
-            ors.add(column + " IN (SELECT customer_name FROM base_customer WHERE salesman = ?)");
-            params.add(empName);
+            ors.add(column + " IN (SELECT customer_name FROM base_customer WHERE salesman_code = ? "
+                    + "OR ((salesman_code IS NULL OR salesman_code = '') AND salesman = ?))");
+            params.add(employee.code());
+            params.add(employee.name());
         }
         if (!dim.regions.isEmpty()) {
             ors.add(column + " IN (SELECT c.customer_name FROM base_customer c "
@@ -378,32 +387,67 @@ public class DataScopeService {
         return true;
     }
 
-    /** 业务员维度：SELF / SUB_TREE / 指定 ID，全部翻译成 employee_name 匹配单据列。 */
-    private boolean appendSalesmanDim(String column, DimValues dim, List<String> predicates,
-                                      List<Object> params) {
+    /**
+     * 业务员维度：SELF / SUB_TREE / 指定 ID。提供编号列时优先匹配 employee_code；
+     * 仅 salesman_code 为空且姓名在全量人员档案中唯一的历史行回退姓名，避免改名或重名串归属。
+     */
+    private boolean appendSalesmanDim(String column, String codeColumn, DimValues dim,
+                                      List<String> predicates, List<Object> params) {
         if (dim == null || dim.unconfigured) return false;
         if (dim.all) return true;
         Set<String> names = new LinkedHashSet<>();
+        Set<String> codes = new LinkedHashSet<>();
         if ((dim.self || dim.subTree) && dim.ids.isEmpty()) {
             // 纯 SELF/SUB_TREE（无显式 ID 交叠）
-            CurrentUser.Principal p = CurrentUser.get();
-            String selfName = currentEmployeeName(p);
-            if (selfName == null) {
+            EmployeeRef self = currentEmployee(CurrentUser.get());
+            if (self == null) {
                 predicates.add("1=0");
                 return true;
             }
-            names.add(selfName);
-            if (dim.subTree) names.addAll(subordinateNames(selfName));
+            names.add(self.name());
+            codes.add(self.code());
+            if (dim.subTree) {
+                Set<String> subordinateNames = subordinateNames(self.name());
+                names.addAll(subordinateNames);
+                codes.addAll(employeeCodesByNames(subordinateNames));
+            }
         } else {
-            names.addAll(employeeNamesByIds(dim.ids));
+            List<EmployeeRef> employees = employeesByIds(dim.ids);
+            for (EmployeeRef employee : employees) {
+                names.add(employee.name());
+                codes.add(employee.code());
+            }
         }
         if (names.isEmpty()) {
             predicates.add("1=0");
             return true;
         }
-        predicates.add(column + " IN (" + placeholders(names.size()) + ")");
-        params.addAll(names);
+        if (codeColumn == null || codeColumn.isBlank()) {
+            predicates.add(column + " IN (" + placeholders(names.size()) + ")");
+            params.addAll(names);
+            return true;
+        }
+        List<String> ors = new ArrayList<>();
+        if (!codes.isEmpty()) {
+            ors.add(codeColumn + " IN (" + placeholders(codes.size()) + ")");
+            params.addAll(codes);
+        }
+        Set<String> uniqueNames = uniqueEmployeeNames(names);
+        if (!uniqueNames.isEmpty()) {
+            ors.add("(" + codeColumn + " IS NULL OR " + codeColumn + " = '') AND "
+                    + column + " IN (" + placeholders(uniqueNames.size()) + ")");
+            params.addAll(uniqueNames);
+        }
+        predicates.add(ors.isEmpty() ? "1=0" : "(" + String.join(" OR ", ors) + ")");
         return true;
+    }
+
+    /** 空编号历史行只允许唯一姓名回退；重名姓名不得对任一同名人员放行。 */
+    private Set<String> uniqueEmployeeNames(Set<String> names) {
+        if (names.isEmpty()) return Set.of();
+        String sql = "SELECT employee_name FROM base_employee WHERE employee_name IN ("
+                + placeholders(names.size()) + ") GROUP BY employee_name HAVING COUNT(*)=1";
+        return new LinkedHashSet<>(jdbcTemplate.queryForList(sql, String.class, names.toArray()));
     }
 
     /** 货主维度：后期多货主，当前单据无 owner 列；按 ID 原样匹配。 */
@@ -552,8 +596,8 @@ public class DataScopeService {
             sb.append('R').append(new TreeSet<>(d.regions));
             sb.append('|');
         }
-        if (p.isPda() && p.warehouseId() != null && !p.warehouseId().isBlank()) {
-            sb.append("PDA=").append(p.warehouseId()).append('|');
+        if ((p.isPda() || p.isSalesApp()) && p.warehouseId() != null && !p.warehouseId().isBlank()) {
+            sb.append(p.isSalesApp() ? "SALES_APP=" : "PDA=").append(p.warehouseId()).append('|');
         }
         if (identityBound) {
             sb.append("UID=").append(p.userId())
@@ -624,12 +668,16 @@ public class DataScopeService {
 
     // ============================ ID/名称翻译 ============================
 
-    private String currentEmployeeName(CurrentUser.Principal p) {
+    private EmployeeRef currentEmployee(CurrentUser.Principal p) {
         if (p == null || p.employeeId() == null || p.employeeId().isBlank()) return null;
-        List<String> names = jdbcTemplate.queryForList(
-                "SELECT employee_name FROM base_employee WHERE employee_id = ?", String.class, p.employeeId());
-        return names.isEmpty() ? null : names.get(0);
+        List<EmployeeRef> rows = jdbcTemplate.query(
+                "SELECT employee_code, employee_name FROM base_employee WHERE employee_id = ?",
+                (rs, rowNum) -> new EmployeeRef(rs.getString("employee_code"), rs.getString("employee_name")),
+                p.employeeId());
+        return rows.isEmpty() ? null : rows.get(0);
     }
+
+    private record EmployeeRef(String code, String name) {}
 
     /** 沿 parent_salesman（存上级 employee_name）向下递归，最多 5 层。 */
     private Set<String> subordinateNames(String selfName) {
@@ -646,11 +694,20 @@ public class DataScopeService {
         return all;
     }
 
-    private Set<String> employeeNamesByIds(Set<String> ids) {
-        if (ids.isEmpty()) return Set.of();
+    private List<EmployeeRef> employeesByIds(Set<String> ids) {
+        if (ids.isEmpty()) return List.of();
+        return jdbcTemplate.query(
+                "SELECT employee_code, employee_name FROM base_employee WHERE employee_id IN ("
+                        + placeholders(ids.size()) + ")",
+                (rs, rowNum) -> new EmployeeRef(rs.getString("employee_code"), rs.getString("employee_name")),
+                ids.toArray());
+    }
+
+    private Set<String> employeeCodesByNames(Set<String> names) {
+        if (names.isEmpty()) return Set.of();
         return new LinkedHashSet<>(jdbcTemplate.queryForList(
-                "SELECT employee_name FROM base_employee WHERE employee_id IN (" + placeholders(ids.size()) + ")",
-                String.class, ids.toArray()));
+                "SELECT employee_code FROM base_employee WHERE employee_name IN (" + placeholders(names.size()) + ")",
+                String.class, names.toArray()));
     }
 
     /** 分类含所有子分类：按 parent_id 逐层展开，返回分类名集合。 */

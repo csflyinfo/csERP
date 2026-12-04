@@ -77,6 +77,9 @@ const routes = [
       { path: 'sales-invoice', name: 'SalesInvoice', component: () => import('@/views/GenericBusinessList.vue'), meta: { title: '销售发票', module: 'salesInvoice' } },
       { path: 'fly-order', name: 'FlyOrder', component: () => import('@/views/GenericBusinessList.vue'), meta: { title: '飞单', module: 'flyOrder' } },
       { path: 'empty-adjust', name: 'EmptyAdjust', component: () => import('@/views/GenericBusinessList.vue'), meta: { title: '客户空退空出', module: 'emptyAdjust' } },
+      // 管理通 APP 拓店/档案审核与轻拜访后台计划（原型 admin-cust-audit/admin-visit-plan）
+      { path: 'sales/customer-audit', name: 'SalesCustomerAudit', component: () => import('@/views/sales/AdminCustAudit.vue'), meta: { title: '客户审核', module: 'sales.customer_apply' } },
+      { path: 'sales/visit-plan', name: 'SalesVisitPlan', component: () => import('@/views/sales/AdminVisitPlan.vue'), meta: { title: '拜访计划管理', module: 'sales.visit_plan' } },
 
       // 库存管理
       { path: 'stock-balance', name: 'StockBalance', component: () => import('@/views/StockQuery.vue'), meta: { title: '库存查询', module: 'stockBalance' } },
@@ -148,6 +151,12 @@ const routes = [
       { path: 'finance/factory-expense', name: 'FinanceFactoryExpense', component: () => import('@/views/finance/FactoryExpense.vue'), meta: { title: '厂家费用单', module: 'fin.factory_expense' } },
       // 厂家费用兑现单（PRD-36 M3：现金/冲应付/其他方式兑现）
       { path: 'finance/factory-settle', name: 'FinanceFactorySettle', component: () => import('@/views/finance/FactorySettle.vue'), meta: { title: '厂家费用兑现单', module: 'fin.factory_settle' } },
+      // 业务员现金交账（PC 财务确认：自动核销现金收款 + 资金/客户流水）
+      { path: 'finance/sales-handover', name: 'FinanceSalesHandover', component: () => import('@/views/finance/SalesHandoverList.vue'), meta: { title: '业务员现金交账', module: 'fin.sales_handover' } },
+      // SALES_APP 非现金收款「确认到账」（复用收款列表，但查询走新菜单权限的受限接口）
+      { path: 'finance/sales-receipt-confirm', name: 'FinanceSalesReceiptConfirm', component: () => import('@/views/GenericBusinessList.vue'), meta: { title: '销售收款到账确认', module: 'receiptPayment', apiModule: 'salesReceiptConfirm' } },
+      // SALES_APP 应收结算锁异常巡检；强制解锁使用独立功能权限
+      { path: 'finance/sales-lock', name: 'FinanceSalesLock', component: () => import('@/views/finance/SalesLockInspection.vue'), meta: { title: '业务员应收结算锁巡检', module: 'fin.sales_lock' } },
 
       // 系统管理（PRD-28 RBAC：用户/角色/模块菜单管理）
       { path: 'user', name: 'User', component: () => import('@/views/system/UserManage.vue'), meta: { title: '用户管理', module: 'user' } },

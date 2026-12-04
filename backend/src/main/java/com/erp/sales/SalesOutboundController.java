@@ -81,7 +81,7 @@ public class SalesOutboundController {
     /** 销售出库单列表/详情共用数据范围目标：仓库/客户/业务员 + 商品分类/品牌按明细行（本表无建档人字段，不做 CREATOR 维度）。 */
     private com.erp.common.security.datascope.DataScopeService.ScopeTarget outboundScopeTarget() {
         return dataScope.target()
-                .warehouse("h.warehouse").customer("h.customer").salesman("h.salesman")
+                .warehouse("h.warehouse").customer("h.customer").salesman("h.salesman", "h.salesman_code")
                 .goodsLines("h.outbound_id", "sales_outbound_detail", "outbound_id");
     }
 
@@ -96,7 +96,7 @@ public class SalesOutboundController {
         StringBuilder sql = new StringBuilder("""
                 SELECT h.outbound_id, h.outbound_no, h.source_order, h.customer, h.warehouse, h.bill_date,
                        h.qty, h.amount, h.cost_amount, h.status, h.stock_updated, h.receipt_generated, h.created_at,
-                       h.salesman, h.territory, h.route_line, h.driver, h.remark,
+                       h.salesman, h.salesman_code, h.delivery_type, h.territory, h.route_line, h.driver, h.remark,
                        -- 派生：出库商品数（SKU 种类）= COUNT(DISTINCT goods_code)；件数 = SUM(qty)
                        (SELECT COUNT(DISTINCT goods_code) FROM sales_outbound_detail d WHERE d.outbound_id = h.outbound_id) AS sku_count,
                        (SELECT COALESCE(SUM(qty), 0) FROM sales_outbound_detail d WHERE d.outbound_id = h.outbound_id) AS piece_count
@@ -175,14 +175,17 @@ public class SalesOutboundController {
 
         String orderId = str(pick(order, "order_id"));
         List<Map<String, Object>> details = jdbcTemplate.queryForList("""
-                SELECT detail_id, goods_code, goods_name, unit_name, qty, price, amount, tax_rate
+                SELECT detail_id, goods_code, goods_name, unit_name, qty, base_qty, convert_qty,
+                       price, amount, tax_rate
                 FROM sales_order_detail WHERE order_id = ? ORDER BY detail_id
                 """, orderId);
 
-        // 已出库数量：合并所有历史 sales_outbound_detail (同 goods_code + source_order)
+        // 已审核出库统一按基本单位汇总；历史 small_unit_qty 缺失时才回退 qty。
         Map<String, BigDecimal> outboundedByGoods = new HashMap<>();
         for (Map<String, Object> r : jdbcTemplate.queryForList("""
-                SELECT d.goods_code AS gc, COALESCE(SUM(d.qty), 0) AS q
+                SELECT d.goods_code AS gc,
+                       COALESCE(SUM(CASE WHEN COALESCE(d.small_unit_qty, 0) > 0
+                                         THEN d.small_unit_qty ELSE d.qty END), 0) AS q
                 FROM sales_outbound_detail d
                 JOIN sales_outbound h ON d.outbound_id = h.outbound_id
                 WHERE h.source_order = ? AND h.status = 'APPROVED'
@@ -195,9 +198,16 @@ public class SalesOutboundController {
         for (Map<String, Object> d : details) {
             String goodsCode = str(pick(d, "goods_code"));
             BigDecimal orderQty = toBd(pick(d, "qty"));
-            BigDecimal outboundedQty = outboundedByGoods.getOrDefault(goodsCode, BigDecimal.ZERO);
-            BigDecimal remainQty = orderQty.subtract(outboundedQty);
-            if (remainQty.signum() < 0) remainQty = BigDecimal.ZERO;
+            BigDecimal orderBaseQty = SalesOrderCreateService.baseQty(d);
+            BigDecimal outboundedPool = outboundedByGoods.getOrDefault(goodsCode, BigDecimal.ZERO);
+            BigDecimal outboundedBaseQty = orderBaseQty.min(outboundedPool.max(BigDecimal.ZERO));
+            outboundedByGoods.put(goodsCode, outboundedPool.subtract(outboundedBaseQty));
+            BigDecimal remainBaseQty = orderBaseQty.subtract(outboundedBaseQty).max(BigDecimal.ZERO);
+            BigDecimal convert = orderQty.signum() > 0
+                    ? orderBaseQty.divide(orderQty, 8, RoundingMode.HALF_UP) : BigDecimal.ONE;
+            if (convert.signum() <= 0) convert = BigDecimal.ONE;
+            BigDecimal outboundedQty = outboundedBaseQty.divide(convert, 4, RoundingMode.HALF_UP);
+            BigDecimal remainQty = remainBaseQty.divide(convert, 4, RoundingMode.HALF_UP);
 
             Map<String, Object> line = new HashMap<>();
             line.put("goodsCode", goodsCode);
@@ -206,6 +216,9 @@ public class SalesOutboundController {
             line.put("orderQty", orderQty);
             line.put("outboundedQty", outboundedQty);
             line.put("remainQty", remainQty);
+            line.put("orderBaseQty", orderBaseQty);
+            line.put("outboundedBaseQty", outboundedBaseQty);
+            line.put("remainBaseQty", remainBaseQty);
             line.put("price", toBd(pick(d, "price")));       // 只读
             line.put("taxRate", str(pick(d, "tax_rate")));
             lines.add(line);
@@ -281,7 +294,7 @@ public class SalesOutboundController {
         Map<String, Object> order = null;
         if (!sourceOrder.isBlank()) {
             List<Map<String, Object>> rows = jdbcTemplate.queryForList(
-                    "SELECT order_id, order_no, customer, customer_code, salesman, warehouse, remark, status " +
+                    "SELECT order_id, order_no, customer, customer_code, salesman, salesman_code, delivery_type, warehouse, remark, status " +
                             "FROM sales_order WHERE order_no = ? OR order_id = ?",
                     sourceOrder, sourceOrder);
             if (!rows.isEmpty()) order = rows.get(0);
@@ -312,9 +325,15 @@ public class SalesOutboundController {
         // 主表备注：请求携带 > 订单 > 空
         String remark = strOrDefault(request.get("remark"),
                 order != null ? str(pick(order, "remark")) : "");
-        // salesman / territory / route_line：优先请求 > 订单 salesman > base_customer 反查
-        String salesman = strOrDefault(request.get("salesman"),
-                order != null ? str(pick(order, "salesman")) : "");
+        // 来源订单的归属快照不可被出库请求覆盖，避免姓名与编号拼成不同业务员。
+        String salesman = order != null
+                ? str(pick(order, "salesman"))
+                : str(request.get("salesman"));
+        String salesmanCode = order != null ? str(pick(order, "salesman_code")) : "";
+        if (salesman.isBlank() && !salesmanCode.isBlank()) salesman = resolveSalesmanName(salesmanCode);
+        // 来源订单是配送方式的唯一事实源，不能用出库请求把自提单改回配送单。
+        String deliveryType = normalizeDeliveryType(order != null
+                ? pick(order, "delivery_type") : request.get("deliveryType"));
         String territory = str(request.get("territory"));
         String routeLine = str(request.get("routeLine"));
         if (territory.isBlank() || routeLine.isBlank() || salesman.isBlank()) {
@@ -330,6 +349,7 @@ public class SalesOutboundController {
                 }
             }
         }
+        if (salesmanCode.isBlank()) salesmanCode = resolveSalesmanCode(salesman);
 
         // driver：优先请求填的实际司机 > 线路上配置的默认司机。发货单/拒收入库单都从这里快照。
         String driver = str(request.get("driver"));
@@ -362,39 +382,6 @@ public class SalesOutboundController {
         }
         if (reqDetails.isEmpty()) throw new IllegalArgumentException("出库明细不能为空");
 
-        // 校验：Σ本次出库 ≤ 商品订单剩余
-        if (order != null) {
-            String orderId = str(pick(order, "order_id"));
-            Map<String, BigDecimal> orderQtyByGoods = new HashMap<>();
-            for (Map<String, Object> od : jdbcTemplate.queryForList(
-                    "SELECT goods_code AS gc, qty AS q FROM sales_order_detail WHERE order_id = ?", orderId)) {
-                orderQtyByGoods.merge(str(pick(od, "gc")), toBd(pick(od, "q")), BigDecimal::add);
-            }
-            Map<String, BigDecimal> outboundedByGoods = new HashMap<>();
-            for (Map<String, Object> r : jdbcTemplate.queryForList("""
-                    SELECT d.goods_code AS gc, COALESCE(SUM(d.qty), 0) AS q
-                    FROM sales_outbound_detail d
-                    JOIN sales_outbound h ON d.outbound_id = h.outbound_id
-                    WHERE h.source_order = ? AND h.status = 'APPROVED'
-                    GROUP BY d.goods_code
-                    """, orderNo)) {
-                outboundedByGoods.put(str(pick(r, "gc")), toBd(pick(r, "q")));
-            }
-            Map<String, BigDecimal> thisTimeByGoods = new HashMap<>();
-            for (Map<String, Object> line : reqDetails) {
-                thisTimeByGoods.merge(str(line.get("goodsCode")), toBd(line.get("qty")), BigDecimal::add);
-            }
-            for (Map.Entry<String, BigDecimal> e : thisTimeByGoods.entrySet()) {
-                BigDecimal orderQ = orderQtyByGoods.getOrDefault(e.getKey(), BigDecimal.ZERO);
-                BigDecimal outbounded = outboundedByGoods.getOrDefault(e.getKey(), BigDecimal.ZERO);
-                BigDecimal remain = orderQ.subtract(outbounded);
-                if (e.getValue().compareTo(remain) > 0) {
-                    throw new IllegalArgumentException(
-                            "商品 " + e.getKey() + " 本次出库 " + e.getValue() + " 超过订单剩余 " + remain);
-                }
-            }
-        }
-
         // 一次性反查明细里所有商品的 base_goods 扩展字段（spec / barcode / base_unit / unit_config）
         java.util.Set<String> codes = new java.util.HashSet<>();
         for (Map<String, Object> line : reqDetails) codes.add(str(line.get("goodsCode")));
@@ -405,6 +392,34 @@ public class SalesOutboundController {
                     "SELECT goods_code, spec, barcode, base_unit, unit_config FROM base_goods WHERE goods_code IN (" + inClause + ")",
                     codes.toArray());
             for (Map<String, Object> g : gRows) goodsInfo.put(str(pick(g, "goods_code")), g);
+        }
+
+        // 校验与库存动作都按基本单位：箱装订单不能再拿箱数直接和瓶库存比较。
+        Map<String, BigDecimal> orderConverts = order != null
+                ? orderLineConverts(str(pick(order, "order_id"))) : Map.of();
+        if (order != null) {
+            String orderId = str(pick(order, "order_id"));
+            Map<String, BigDecimal> orderQtyByGoods = new HashMap<>();
+            for (Map<String, Object> od : jdbcTemplate.queryForList(
+                    "SELECT goods_code, qty, base_qty, convert_qty FROM sales_order_detail WHERE order_id = ?", orderId)) {
+                orderQtyByGoods.merge(str(pick(od, "goods_code")),
+                        SalesOrderCreateService.baseQty(od), BigDecimal::add);
+            }
+            Map<String, BigDecimal> outboundedByGoods = approvedOutboundBaseQty(orderNo, null);
+            Map<String, BigDecimal> thisTimeByGoods = new HashMap<>();
+            for (Map<String, Object> line : reqDetails) {
+                String code = str(line.get("goodsCode"));
+                thisTimeByGoods.merge(code, requestBaseQty(line, goodsInfo.get(code), orderConverts), BigDecimal::add);
+            }
+            for (Map.Entry<String, BigDecimal> e : thisTimeByGoods.entrySet()) {
+                BigDecimal orderQ = orderQtyByGoods.getOrDefault(e.getKey(), BigDecimal.ZERO);
+                BigDecimal outbounded = outboundedByGoods.getOrDefault(e.getKey(), BigDecimal.ZERO);
+                BigDecimal remain = orderQ.subtract(outbounded);
+                if (e.getValue().compareTo(remain) > 0) {
+                    throw new IllegalArgumentException("商品 " + e.getKey() + " 本次出库基本单位 "
+                            + e.getValue().toPlainString() + " 超过订单剩余基本单位 " + remain.toPlainString());
+                }
+            }
         }
 
         BigDecimal totalQty = BigDecimal.ZERO;
@@ -419,7 +434,10 @@ public class SalesOutboundController {
                 cp = inventoryCostService.getCurrentCostPrice(str(line.get("goodsCode")), warehouse);
                 if (cp == null) cp = BigDecimal.ZERO;
             }
-            BigDecimal ca = q.multiply(cp).setScale(2, RoundingMode.HALF_UP);
+            BigDecimal smallUnitQty = requestBaseQty(line,
+                    goodsInfo.get(str(line.get("goodsCode"))), orderConverts);
+            BigDecimal ca = smallUnitQty.multiply(cp).setScale(2, RoundingMode.HALF_UP);
+            line.put("_smallUnitQty", smallUnitQty);
             line.put("_amount", a);
             line.put("_costPrice", cp);
             line.put("_costAmount", ca);
@@ -435,10 +453,10 @@ public class SalesOutboundController {
         jdbcTemplate.update("""
                 INSERT INTO sales_outbound (outbound_id, outbound_no, source_order, customer, warehouse,
                     bill_date, qty, amount, cost_amount, status, stock_updated, receipt_generated,
-                    salesman, territory, route_line, driver, remark)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', FALSE, FALSE, ?, ?, ?, ?, ?)
+                    salesman, salesman_code, delivery_type, territory, route_line, driver, remark)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', FALSE, FALSE, ?, ?, ?, ?, ?, ?, ?)
                 """, id, no, orderNo, customer, warehouse, billDate, totalQty, totalAmount, totalCostAmount,
-                salesman, territory, routeLine, emptyToNull(driver), remark);
+                salesman, salesmanCode, deliveryType, territory, routeLine, emptyToNull(driver), remark);
 
         for (Map<String, Object> line : reqDetails) {
             BigDecimal q = toBd(line.get("qty"));
@@ -455,17 +473,7 @@ public class SalesOutboundController {
             String spec = g != null ? str(pick(g, "spec")) : str(line.get("spec"));
             String barcode = g != null ? str(pick(g, "barcode")) : str(line.get("barcode"));
             String smallUnitName = g != null ? str(pick(g, "base_unit")) : str(line.get("smallUnitName"));
-            // 小单位数量：由 unit_config 里查大单位→小单位换算率；找不到就跟 qty 相同
-            BigDecimal smallUnitQty = q;
-            if (g != null) {
-                Object uc = pick(g, "unit_config");
-                if (uc != null) {
-                    try {
-                        BigDecimal convert = extractSmallUnitConvertQty(String.valueOf(uc), str(line.get("unitName")));
-                        if (convert != null && convert.signum() > 0) smallUnitQty = q.multiply(convert);
-                    } catch (Exception ignore) { /* JSON 解析失败按 qty 处理 */ }
-                }
-            }
+            BigDecimal smallUnitQty = (BigDecimal) line.get("_smallUnitQty");
 
             String detailId = "SOUD" + UUID.randomUUID().toString().replace("-", "").substring(0, 12).toUpperCase();
             jdbcTemplate.update("""
@@ -480,7 +488,7 @@ public class SalesOutboundController {
 
             // 出库单占用批次库存：锁定所选批次。
             // 不联动 inv_stock_balance —— 这批量已被来源销售订单锁在 balance 层，联动就是双重占用。
-            inventoryCostService.lockBatch(code, warehouse, batchNo, q);
+            inventoryCostService.lockBatch(code, warehouse, batchNo, smallUnitQty);
         }
 
         log("sales.outbound", "CREATE", no, "创建销售出库单（来源订单：" + orderNo + "）并锁定所选批次");
@@ -518,42 +526,6 @@ public class SalesOutboundController {
                 ? (List<Map<String, Object>>) l : new ArrayList<>();
         if (reqDetails.isEmpty()) return ApiResponse.fail("400", "出库明细不能为空");
 
-        if (!sourceOrderNo.isBlank()) {
-            List<Map<String, Object>> orderRows = jdbcTemplate.queryForList(
-                    "SELECT order_id FROM sales_order WHERE order_no = ?", sourceOrderNo);
-            if (!orderRows.isEmpty()) {
-                String orderId = str(pick(orderRows.get(0), "order_id"));
-                Map<String, BigDecimal> orderQtyByGoods = new HashMap<>();
-                for (Map<String, Object> od : jdbcTemplate.queryForList(
-                        "SELECT goods_code AS gc, qty AS q FROM sales_order_detail WHERE order_id = ?", orderId)) {
-                    orderQtyByGoods.merge(str(pick(od, "gc")), toBd(pick(od, "q")), BigDecimal::add);
-                }
-                Map<String, BigDecimal> outboundedByGoods = new HashMap<>();
-                for (Map<String, Object> r : jdbcTemplate.queryForList("""
-                        SELECT d.goods_code AS gc, COALESCE(SUM(d.qty), 0) AS q
-                        FROM sales_outbound_detail d
-                        JOIN sales_outbound h ON d.outbound_id = h.outbound_id
-                        WHERE h.source_order = ? AND h.status = 'APPROVED' AND h.outbound_id <> ?
-                        GROUP BY d.goods_code
-                        """, sourceOrderNo, outboundId)) {
-                    outboundedByGoods.put(str(pick(r, "gc")), toBd(pick(r, "q")));
-                }
-                Map<String, BigDecimal> thisTimeByGoods = new HashMap<>();
-                for (Map<String, Object> line : reqDetails) {
-                    thisTimeByGoods.merge(str(line.get("goodsCode")), toBd(line.get("qty")), BigDecimal::add);
-                }
-                for (Map.Entry<String, BigDecimal> e : thisTimeByGoods.entrySet()) {
-                    BigDecimal orderQ = orderQtyByGoods.getOrDefault(e.getKey(), BigDecimal.ZERO);
-                    BigDecimal outbounded = outboundedByGoods.getOrDefault(e.getKey(), BigDecimal.ZERO);
-                    BigDecimal remain = orderQ.subtract(outbounded);
-                    if (e.getValue().compareTo(remain) > 0) {
-                        throw new IllegalArgumentException(
-                                "商品 " + e.getKey() + " 本次出库 " + e.getValue() + " 超过订单剩余 " + remain);
-                    }
-                }
-            }
-        }
-
         // 反查 base_goods 补 spec / barcode / smallUnit / unit_config
         java.util.Set<String> codes = new java.util.HashSet<>();
         for (Map<String, Object> line : reqDetails) codes.add(str(line.get("goodsCode")));
@@ -564,6 +536,37 @@ public class SalesOutboundController {
                     "SELECT goods_code, spec, barcode, base_unit, unit_config FROM base_goods WHERE goods_code IN (" + inClause + ")",
                     codes.toArray());
             for (Map<String, Object> g : gRows) goodsInfo.put(str(pick(g, "goods_code")), g);
+        }
+
+        Map<String, BigDecimal> orderConverts = sourceOrderNo.isBlank()
+                ? Map.of() : orderLineConverts(sourceOrderNo);
+        if (!sourceOrderNo.isBlank()) {
+            List<Map<String, Object>> orderRows = jdbcTemplate.queryForList(
+                    "SELECT order_id FROM sales_order WHERE order_no = ?", sourceOrderNo);
+            if (!orderRows.isEmpty()) {
+                String orderId = str(pick(orderRows.get(0), "order_id"));
+                Map<String, BigDecimal> orderQtyByGoods = new HashMap<>();
+                for (Map<String, Object> od : jdbcTemplate.queryForList(
+                        "SELECT goods_code, qty, base_qty, convert_qty FROM sales_order_detail WHERE order_id = ?", orderId)) {
+                    orderQtyByGoods.merge(str(pick(od, "goods_code")),
+                            SalesOrderCreateService.baseQty(od), BigDecimal::add);
+                }
+                Map<String, BigDecimal> outboundedByGoods = approvedOutboundBaseQty(sourceOrderNo, outboundId);
+                Map<String, BigDecimal> thisTimeByGoods = new HashMap<>();
+                for (Map<String, Object> line : reqDetails) {
+                    String code = str(line.get("goodsCode"));
+                    thisTimeByGoods.merge(code, requestBaseQty(line, goodsInfo.get(code), orderConverts), BigDecimal::add);
+                }
+                for (Map.Entry<String, BigDecimal> e : thisTimeByGoods.entrySet()) {
+                    BigDecimal orderQ = orderQtyByGoods.getOrDefault(e.getKey(), BigDecimal.ZERO);
+                    BigDecimal outbounded = outboundedByGoods.getOrDefault(e.getKey(), BigDecimal.ZERO);
+                    BigDecimal remain = orderQ.subtract(outbounded);
+                    if (e.getValue().compareTo(remain) > 0) {
+                        throw new IllegalArgumentException("商品 " + e.getKey() + " 本次出库基本单位 "
+                                + e.getValue().toPlainString() + " 超过订单剩余基本单位 " + remain.toPlainString());
+                    }
+                }
+            }
         }
 
         // 从当前主表拿 warehouse（明细写入需要）
@@ -583,7 +586,10 @@ public class SalesOutboundController {
                 cp = inventoryCostService.getCurrentCostPrice(str(line.get("goodsCode")), warehouse);
                 if (cp == null) cp = BigDecimal.ZERO;
             }
-            BigDecimal ca = q.multiply(cp).setScale(2, RoundingMode.HALF_UP);
+            BigDecimal smallUnitQty = requestBaseQty(line,
+                    goodsInfo.get(str(line.get("goodsCode"))), orderConverts);
+            BigDecimal ca = smallUnitQty.multiply(cp).setScale(2, RoundingMode.HALF_UP);
+            line.put("_smallUnitQty", smallUnitQty);
             line.put("_amount", a);
             line.put("_costPrice", cp);
             line.put("_costAmount", ca);
@@ -620,16 +626,7 @@ public class SalesOutboundController {
             String spec = g != null ? str(pick(g, "spec")) : str(line.get("spec"));
             String barcode = g != null ? str(pick(g, "barcode")) : str(line.get("barcode"));
             String smallUnitName = g != null ? str(pick(g, "base_unit")) : str(line.get("smallUnitName"));
-            BigDecimal smallUnitQty = q;
-            if (g != null) {
-                Object uc = pick(g, "unit_config");
-                if (uc != null) {
-                    try {
-                        BigDecimal convert = extractSmallUnitConvertQty(String.valueOf(uc), str(line.get("unitName")));
-                        if (convert != null && convert.signum() > 0) smallUnitQty = q.multiply(convert);
-                    } catch (Exception ignore) { /* ignore */ }
-                }
-            }
+            BigDecimal smallUnitQty = (BigDecimal) line.get("_smallUnitQty");
 
             String detailId = "SOUD" + UUID.randomUUID().toString().replace("-", "").substring(0, 12).toUpperCase();
             jdbcTemplate.update("""
@@ -643,7 +640,7 @@ public class SalesOutboundController {
                     spec, barcode, productionDate, smallUnitName, smallUnitQty, detailRemark);
 
             // 按新明细重新锁定批次
-            inventoryCostService.lockBatch(code, warehouse, batchNo, q);
+            inventoryCostService.lockBatch(code, warehouse, batchNo, smallUnitQty);
         }
 
         log("sales.outbound", "UPDATE", outboundNo, "销售出库单编辑，已按新明细重锁批次");
@@ -653,14 +650,53 @@ public class SalesOutboundController {
     /** 释放某张出库单当前明细占用的批次锁定（编辑重锁前 / 审核扣批次实物前调用）。 */
     private void releaseBatchLocksOf(String outboundId) {
         for (Map<String, Object> d : jdbcTemplate.queryForList(
-                "SELECT goods_code, warehouse, batch_no, qty FROM sales_outbound_detail WHERE outbound_id = ?",
-                outboundId)) {
+                "SELECT goods_code, warehouse, batch_no, small_unit_qty, qty " +
+                        "FROM sales_outbound_detail WHERE outbound_id = ?", outboundId)) {
             inventoryCostService.releaseBatchLock(
                     str(pick(d, "goods_code")),
                     str(pick(d, "warehouse")),
                     str(pick(d, "batch_no")),
-                    toBd(pick(d, "qty")));
+                    outboundBaseQty(d));
         }
+    }
+
+    /** 来源订单的换算率快照；商品档案后续改单位配置不得改变旧订单的锁库/出库数量。 */
+    private Map<String, BigDecimal> orderLineConverts(String orderKey) {
+        Map<String, BigDecimal> result = new HashMap<>();
+        for (Map<String, Object> detail : jdbcTemplate.queryForList(
+                "SELECT d.goods_code, d.unit_name, d.qty, d.base_qty, d.convert_qty "
+                        + "FROM sales_order_detail d JOIN sales_order o ON o.order_id=d.order_id "
+                        + "WHERE o.order_id=? OR o.order_no=?", orderKey, orderKey)) {
+            result.put(orderLineKey(str(pick(detail, "goods_code")), str(pick(detail, "unit_name"))),
+                    orderConvertQty(detail));
+        }
+        return result;
+    }
+
+    private static BigDecimal requestBaseQty(Map<String, Object> line, Map<String, Object> goods,
+                                             Map<String, BigDecimal> orderConverts) {
+        BigDecimal convert = orderConverts.get(orderLineKey(
+                str(line.get("goodsCode")), str(line.get("unitName"))));
+        BigDecimal qty = toBd(line.get("qty"));
+        return convert != null && convert.signum() > 0
+                ? qty.multiply(convert) : smallUnitQty(goods, str(line.get("unitName")), qty);
+    }
+
+    private static String orderLineKey(String goodsCode, String unitName) {
+        return goodsCode + "\u0000" + unitName;
+    }
+
+    /** 原订单销售单位到基本单位的换算率，兼容历史 base_qty/convert_qty 缺失。 */
+    private static BigDecimal orderConvertQty(Map<String, Object> orderDetail) {
+        BigDecimal convert = toBd(pick(orderDetail, "convert_qty"));
+        if (convert.signum() <= 0) {
+            BigDecimal qty = toBd(pick(orderDetail, "qty"));
+            BigDecimal baseQty = toBd(pick(orderDetail, "base_qty"));
+            if (qty.signum() > 0 && baseQty.signum() > 0) {
+                convert = baseQty.divide(qty, 8, RoundingMode.HALF_UP);
+            }
+        }
+        return convert.signum() > 0 ? convert : BigDecimal.ONE;
     }
 
     /**
@@ -668,6 +704,48 @@ public class SalesOutboundController {
      * unit_config 形如：[{"unitType":"小单位","unitName":"瓶","convertQty":1}, {"unitType":"大单位","unitName":"箱","convertQty":24}]
      * 传入 unitName（如"箱"），返回其 convertQty（如 24）。若是小单位或找不到返回 1。
      */
+    private static BigDecimal smallUnitQty(Map<String, Object> goods, String unitName, BigDecimal qty) {
+        if (goods == null) return qty;
+        Object unitConfig = pick(goods, "unit_config");
+        if (unitConfig == null) return qty;
+        try {
+            BigDecimal convert = extractSmallUnitConvertQty(String.valueOf(unitConfig), unitName);
+            return convert != null && convert.signum() > 0 ? qty.multiply(convert) : qty;
+        } catch (Exception ignored) {
+            return qty;
+        }
+    }
+
+    /** 已审核出库按基本单位汇总；编辑时可排除当前单，历史空小单位量兼容回退 qty。 */
+    private Map<String, BigDecimal> approvedOutboundBaseQty(String orderNo, String excludedOutboundId) {
+        StringBuilder sql = new StringBuilder("""
+                SELECT d.goods_code AS goods_code,
+                       COALESCE(SUM(CASE WHEN COALESCE(d.small_unit_qty, 0) > 0
+                                         THEN d.small_unit_qty ELSE d.qty END), 0) AS base_qty
+                FROM sales_outbound_detail d
+                JOIN sales_outbound h ON d.outbound_id = h.outbound_id
+                WHERE h.source_order = ? AND h.status = 'APPROVED'
+                """);
+        List<Object> args = new ArrayList<>();
+        args.add(orderNo);
+        if (excludedOutboundId != null && !excludedOutboundId.isBlank()) {
+            sql.append(" AND h.outbound_id <> ?");
+            args.add(excludedOutboundId);
+        }
+        sql.append(" GROUP BY d.goods_code");
+        Map<String, BigDecimal> result = new HashMap<>();
+        for (Map<String, Object> row : jdbcTemplate.queryForList(sql.toString(), args.toArray())) {
+            result.put(str(pick(row, "goods_code")), toBd(pick(row, "base_qty")));
+        }
+        return result;
+    }
+
+    /** 已保存出库明细的库存数量；历史行没有 small_unit_qty 时兼容回退 qty。 */
+    private static BigDecimal outboundBaseQty(Map<String, Object> detail) {
+        BigDecimal smallQty = toBd(pick(detail, "small_unit_qty"));
+        return smallQty.signum() > 0 ? smallQty : toBd(pick(detail, "qty"));
+    }
+
     private static BigDecimal extractSmallUnitConvertQty(String unitConfigJson, String unitName) {
         if (unitConfigJson == null || unitConfigJson.isBlank() || unitName == null || unitName.isBlank())
             return BigDecimal.ONE;
@@ -783,23 +861,22 @@ public class SalesOutboundController {
         //   · balance 层：来源订单从创建起就锁着这批量，不先释放，salesOutbound 的
         //     「可用库存 = 实物 − 锁定 − 冻结」校验会被自己的锁定挡下
         for (Map<String, Object> d : details) {
+            BigDecimal baseQty = outboundBaseQty(d);
             inventoryCostService.releaseBatchLock(
                     str(pick(d, "goods_code")),
                     str(pick(d, "warehouse")),
-                    str(pick(d, "batch_no")),
-                    toBd(pick(d, "qty")));
+                    str(pick(d, "batch_no")), baseQty);
             if (!sourceOrderNo.isBlank()) {
                 inventoryCostService.releaseLock(
                         str(pick(d, "goods_code")),
-                        str(pick(d, "warehouse")),
-                        toBd(pick(d, "qty")));
+                        str(pick(d, "warehouse")), baseQty);
             }
             inventoryCostService.salesOutbound(
                     str(pick(d, "goods_code")),
                     str(pick(d, "goods_name")),
                     str(pick(d, "warehouse")),
                     str(pick(d, "batch_no")),  // 可空 → 只扣 stock_balance 不扣批次层
-                    toBd(pick(d, "qty")),
+                    baseQty,
                     outboundNo,
                     allowNegative
             );
@@ -866,7 +943,7 @@ public class SalesOutboundController {
         String outboundNo = str(pick(heads.get(0), "outbound_no"));
         boolean hasSource = !str(pick(heads.get(0), "source_order")).isBlank();
         List<Map<String, Object>> details = jdbcTemplate.queryForList(
-                "SELECT goods_code, goods_name, warehouse, batch_no, qty "
+                "SELECT goods_code, goods_name, warehouse, batch_no, small_unit_qty, qty "
                         + "FROM sales_outbound_detail WHERE outbound_id = ?", outboundId);
         List<String> breaches = new ArrayList<>();
         for (Map<String, Object> d : details) {
@@ -874,7 +951,7 @@ public class SalesOutboundController {
             String goodsName = str(pick(d, "goods_name"));
             String wh = str(pick(d, "warehouse"));
             String batch = str(pick(d, "batch_no"));
-            BigDecimal qty = toBd(pick(d, "qty"));
+            BigDecimal qty = outboundBaseQty(d);
             String label = (goodsName.isBlank() ? goods : goodsName) + "（" + wh + "）";
 
             // 余额层
@@ -923,7 +1000,7 @@ public class SalesOutboundController {
      *
      * <p>与人工 {@code /sales/outbound/create} 的区别：批次锁在波次<b>下放</b>时已由
      * {@code InventoryCostService.lockBatch} 预先占好，这里写明细时<b>不再重复加锁</b>，
-     * 直接进入审核兑现。{@code lines} 每项为 {@code {goodsCode, qty, batchNo}}。
+     * 直接进入审核兑现。{@code lines} 每项为 {@code {goodsCode, qty, batchNo}}，其中 qty 为已拣基本单位数量。
      *
      * @return 生成的销售发货单号
      */
@@ -934,7 +1011,8 @@ public class SalesOutboundController {
             throw new IllegalArgumentException("缺少来源销售订单号");
         }
         List<Map<String, Object>> orderRows = jdbcTemplate.queryForList(
-                "SELECT order_id, order_no, customer, customer_code, salesman, warehouse, remark, status, amount " +
+                "SELECT order_id, order_no, customer, customer_code, salesman, salesman_code, " +
+                        "delivery_type, warehouse, remark, status, amount " +
                         "FROM sales_order WHERE order_no = ? OR order_id = ?",
                 sourceOrderNo, sourceOrderNo);
         if (orderRows.isEmpty()) throw new IllegalArgumentException("销售订单不存在：" + sourceOrderNo);
@@ -954,6 +1032,9 @@ public class SalesOutboundController {
         String wh = (warehouse == null || warehouse.isBlank()) ? str(pick(order, "warehouse")) : warehouse;
         // 业务员/片区/线路/司机：从 base_customer 反查（与 create 同口径）
         String salesman = str(pick(order, "salesman"));
+        String salesmanCode = str(pick(order, "salesman_code"));
+        if (salesman.isBlank() && !salesmanCode.isBlank()) salesman = resolveSalesmanName(salesmanCode);
+        String deliveryType = normalizeDeliveryType(pick(order, "delivery_type"));
         String territory = "", routeLine = "", driver = "";
         String customerCode = str(pick(order, "customer_code"));
         if (!customerCode.isBlank()) {
@@ -966,6 +1047,7 @@ public class SalesOutboundController {
                 routeLine = str(pick(cust.get(0), "r"));
             }
         }
+        if (salesmanCode.isBlank()) salesmanCode = resolveSalesmanCode(salesman);
         if (driver.isBlank() && !routeLine.isBlank()) {
             List<String> ld = jdbcTemplate.queryForList(
                     "SELECT driver FROM base_route_line WHERE route_line_name = ? OR route_line_code = ? LIMIT 1",
@@ -976,7 +1058,8 @@ public class SalesOutboundController {
         // 从订单明细取单价/商品名/单位
         Map<String, Map<String, Object>> orderDetailByGoods = new HashMap<>();
         for (Map<String, Object> od : jdbcTemplate.queryForList(
-                "SELECT goods_code, goods_name, unit_name, qty, price FROM sales_order_detail WHERE order_id = ?",
+                "SELECT goods_code, goods_name, unit_name, qty, base_qty, convert_qty, price "
+                        + "FROM sales_order_detail WHERE order_id = ?",
                 str(pick(order, "order_id")))) {
             orderDetailByGoods.put(str(pick(od, "goods_code")), od);
         }
@@ -997,14 +1080,17 @@ public class SalesOutboundController {
         List<Map<String, Object>> normalized = new ArrayList<>();
         for (Map<String, Object> line : lines) {
             String code = str(line.get("goodsCode"));
-            BigDecimal q = toBd(line.get("qty"));
-            if (q.signum() <= 0) continue;
+            BigDecimal baseQty = toBd(line.get("qty"));
+            if (baseQty.signum() <= 0) continue;
             Map<String, Object> od = orderDetailByGoods.getOrDefault(code, Map.of());
+            BigDecimal convert = orderConvertQty(od);
+            BigDecimal q = baseQty.divide(convert, 4, RoundingMode.HALF_UP);
             BigDecimal p = toBd(pick(od, "price"));
-            BigDecimal a = q.multiply(p).setScale(2, RoundingMode.HALF_UP);
+            // WMS 传入基本单位实拣量；金额按原销售单位单价折算，成本直接按基本单位计算。
+            BigDecimal a = baseQty.multiply(p).divide(convert, 2, RoundingMode.HALF_UP);
             BigDecimal cp = inventoryCostService.getCurrentCostPrice(code, wh);
             if (cp == null) cp = BigDecimal.ZERO;
-            BigDecimal ca = q.multiply(cp).setScale(2, RoundingMode.HALF_UP);
+            BigDecimal ca = baseQty.multiply(cp).setScale(2, RoundingMode.HALF_UP);
             String batchNo = str(line.get("batchNo"));
             totalQty = totalQty.add(q);
             totalAmount = totalAmount.add(a);
@@ -1014,16 +1100,6 @@ public class SalesOutboundController {
             String spec = g != null ? str(pick(g, "spec")) : "";
             String barcode = g != null ? str(pick(g, "barcode")) : "";
             String smallUnit = g != null ? str(pick(g, "base_unit")) : str(pick(od, "unit_name"));
-            BigDecimal smallQty = q;
-            if (g != null) {
-                Object uc = pick(g, "unit_config");
-                if (uc != null) {
-                    try {
-                        BigDecimal convert = extractSmallUnitConvertQty(String.valueOf(uc), str(pick(od, "unit_name")));
-                        if (convert != null && convert.signum() > 0) smallQty = q.multiply(convert);
-                    } catch (Exception ignore) {}
-                }
-            }
             Map<String, Object> n = new HashMap<>();
             n.put("code", code);
             n.put("goodsName", str(pick(od, "goods_name")));
@@ -1031,7 +1107,7 @@ public class SalesOutboundController {
             n.put("qty", q); n.put("price", p); n.put("amount", a);
             n.put("costPrice", cp); n.put("costAmount", ca); n.put("batchNo", batchNo);
             n.put("spec", spec); n.put("barcode", barcode);
-            n.put("smallUnit", smallUnit); n.put("smallQty", smallQty);
+            n.put("smallUnit", smallUnit); n.put("smallQty", baseQty);
             normalized.add(n);
         }
         if (normalized.isEmpty()) throw new IllegalArgumentException("WMS 出库明细为空");
@@ -1044,10 +1120,10 @@ public class SalesOutboundController {
             jdbcTemplate.update("""
                     INSERT INTO sales_outbound (outbound_id, outbound_no, source_order, customer, warehouse,
                         bill_date, qty, amount, cost_amount, status, stock_updated, receipt_generated,
-                        salesman, territory, route_line, driver, remark)
-                    VALUES (?, ?, ?, ?, ?, CURRENT_DATE, ?, ?, ?, 'PENDING', FALSE, FALSE, ?, ?, ?, ?, ?)
+                        salesman, salesman_code, delivery_type, territory, route_line, driver, remark)
+                    VALUES (?, ?, ?, ?, ?, CURRENT_DATE, ?, ?, ?, 'PENDING', FALSE, FALSE, ?, ?, ?, ?, ?, ?, ?)
                     """, id, no, orderNo, customer, wh, totalQty, totalAmount, totalCost,
-                    salesman, territory, routeLine, emptyToNull(driver),
+                    salesman, salesmanCode, deliveryType, territory, routeLine, emptyToNull(driver),
                     "WMS波次自动出库");
         } catch (org.springframework.dao.DuplicateKeyException dup) {
             // 并发/重放复核：另一事务已为该订单建了出库单（uk_sales_outbound_source_order）。
@@ -1090,6 +1166,36 @@ public class SalesOutboundController {
     private void log(String moduleCode, String action, String bizNo, String detail) {
         // PRD-31 操作日志统一走 OperationLogService（真实操作人/IP/耗时/中文名/单据时间线）
         opLog.log(moduleCode, action, com.erp.system.KeyFields.BIZ_SALES_OUTBOUND, null, bizNo, detail);
+    }
+
+    private String resolveSalesmanCode(String salesman) {
+        if (salesman == null || salesman.isBlank()) return null;
+        List<String> codes = jdbcTemplate.queryForList(
+                "SELECT employee_code FROM base_employee WHERE employee_name = ?", String.class, salesman);
+        if (codes.size() != 1) {
+            throw new IllegalArgumentException(codes.isEmpty()
+                    ? "业务员未匹配人员档案，请先核对来源订单"
+                    : "业务员姓名在人员档案中不唯一，请先按工号核对人员档案");
+        }
+        return codes.get(0);
+    }
+
+    private String resolveSalesmanName(String salesmanCode) {
+        if (salesmanCode == null || salesmanCode.isBlank()) return null;
+        List<String> names = jdbcTemplate.queryForList(
+                "SELECT employee_name FROM base_employee WHERE employee_code = ?", String.class, salesmanCode);
+        if (names.size() != 1) {
+            throw new IllegalArgumentException("业务员编号未唯一匹配人员档案，请先核对来源订单");
+        }
+        return names.get(0);
+    }
+
+    private static String normalizeDeliveryType(Object value) {
+        String deliveryType = strOrDefault(value, "DELIVERY").trim().toUpperCase(Locale.ROOT);
+        if (!"DELIVERY".equals(deliveryType) && !"SELF_PICKUP".equals(deliveryType)) {
+            throw new IllegalArgumentException("配送方式仅支持 DELIVERY 或 SELF_PICKUP");
+        }
+        return deliveryType;
     }
 
     private static String str(Object o) { return o == null ? "" : String.valueOf(o); }

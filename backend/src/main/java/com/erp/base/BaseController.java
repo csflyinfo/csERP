@@ -43,6 +43,8 @@ public class BaseController {
     private final com.erp.common.security.datascope.DataScopeService dataScope;
     private final com.erp.common.security.FieldMasker fieldMasker;
     private final GoodsImportSupport goodsImportSupport;
+    private final com.erp.sales.SalesPriceService salesPriceService;
+    private final com.erp.base.service.BaseCustomerCommandService customerCommandService;
 
     public BaseController(BaseCategoryService categoryService,
                           BaseUnitService unitService,
@@ -55,7 +57,9 @@ public class BaseController {
                           com.erp.system.OperationLogService opLog,
                           com.erp.common.security.datascope.DataScopeService dataScope,
                           com.erp.common.security.FieldMasker fieldMasker,
-                          GoodsImportSupport goodsImportSupport) {
+                          GoodsImportSupport goodsImportSupport,
+                          com.erp.sales.SalesPriceService salesPriceService,
+                          com.erp.base.service.BaseCustomerCommandService customerCommandService) {
         this.categoryService = categoryService;
         this.unitService = unitService;
         this.brandService = brandService;
@@ -68,6 +72,8 @@ public class BaseController {
         this.dataScope = dataScope;
         this.fieldMasker = fieldMasker;
         this.goodsImportSupport = goodsImportSupport;
+        this.salesPriceService = salesPriceService;
+        this.customerCommandService = customerCommandService;
     }
 
     /**
@@ -851,17 +857,15 @@ public class BaseController {
         return s.isEmpty() ? fallback : s;
     }
 
+    /**
+     * 客户创建/更新统一走 {@link BaseCustomerCommandService}：编码、名称、价格组、信用、
+     * 归属校验与地址落库同一事务，杜绝「先删地址后插入，中途失败留空地址」的半更新
+     * （方案 §5.3 落地前置）。地址三态：未提交=不变、明确空数组=清空、非空=全量替换。
+     */
     @RequirePerm(value = "base.customer.add", name = "新增")
     @PostMapping("/customer/create")
     public ApiResponse<BaseCustomer> createCustomer(@RequestBody Map<String, Object> request) {
-        String validationError = validateCustomerPriceGroup(request);
-        if (validationError != null) return ApiResponse.fail("400", validationError);
-        BaseCustomer entity = new BaseCustomer();
-        entity.setCustomerId(genId("C"));
-        fillCustomerEntity(entity, request);
-        entity.setStatus("NORMAL");
-        customerService.save(entity);
-        saveCustomerAddresses(entity.getCustomerCode(), request.get("addresses"));
+        BaseCustomer entity = customerCommandService.createCustomer(request);
         opLog.log(com.erp.system.OperationModule.BASE_CUSTOMER, com.erp.system.OperationAction.CREATE,
                 com.erp.system.KeyFields.BIZ_CUSTOMER, entity.getCustomerId(), entity.getCustomerCode(),
                 "新增客户：" + entity.getCustomerCode() + " " + entity.getCustomerName());
@@ -871,87 +875,15 @@ public class BaseController {
     @RequirePerm(value = "base.customer.edit", name = "修改")
     @PostMapping("/customer/update")
     public ApiResponse<Void> updateCustomer(@RequestBody Map<String, Object> request) {
-        String validationError = validateCustomerPriceGroup(request);
-        if (validationError != null) return ApiResponse.fail("400", validationError);
-        String code = (String) request.get("customerCode");
-        BaseCustomer entity = customerService.getOne(new QueryWrapper<BaseCustomer>().eq("customer_code", code));
-        if (entity == null) return ApiResponse.fail("404", "客户不存在");
-        java.util.Map<String, Object> before = masterSnapshot(entity);
-        String originalCode = entity.getCustomerCode();
-        fillCustomerEntity(entity, request);
-        entity.setCustomerCode(originalCode);
-        if (request.get("status") != null) entity.setStatus((String) request.get("status"));
-        customerService.updateById(entity);
-        saveCustomerAddresses(originalCode, request.get("addresses"));
-        BaseCustomer afterEntity = customerService.getOne(new QueryWrapper<BaseCustomer>().eq("customer_code", originalCode));
+        BaseCustomerCommandService.CustomerUpdateResult result =
+                customerCommandService.updateCustomer(request);
+        BaseCustomer entity = result.entity();
         opLog.logUpdate(com.erp.system.OperationModule.BASE_CUSTOMER, com.erp.system.KeyFields.BIZ_CUSTOMER,
-                entity.getCustomerId(), originalCode, before, masterSnapshot(afterEntity));
+                entity.getCustomerId(), entity.getCustomerCode(), result.before(), result.after());
         return ApiResponse.ok(null);
     }
 
-    /** 校验客户提交的价格组：非空则必须启用中且状态正常。返回 null=通过，否则返回错误信息。 */
-    private String validateCustomerPriceGroup(Map<String, Object> request) {
-        Object v = request.get("priceGroupCode");
-        if (v == null) return null;
-        String code = String.valueOf(v).trim();
-        if (code.isEmpty()) return null; // 空 = 使用商品默认售价
-        try {
-            java.util.List<Map<String, Object>> rows = jdbcTemplate.queryForList(
-                    "SELECT enabled, status FROM base_price_group WHERE price_group_code = ?", code);
-            if (rows.isEmpty()) return "价格组不存在：" + code;
-            Map<String, Object> r = rows.get(0);
-            Object en = r.get("enabled"); if (en == null) en = r.get("ENABLED");
-            Object st = r.get("status"); if (st == null) st = r.get("STATUS");
-            boolean enabled = en instanceof Boolean b ? b : (en instanceof Number n && n.intValue() > 0);
-            String status = st == null ? "" : String.valueOf(st);
-            if (!"NORMAL".equalsIgnoreCase(status)) return "价格组已停用，不允许引用：" + code;
-            if (!enabled) return "价格组未启用，不允许引用：" + code;
-        } catch (Exception e) {
-            // 表不存在或其他异常，放行不阻塞主流程
-        }
-        return null;
-    }
-
-    /** 客户地址子表：全量替换保存。空 list = 保持不变（避免误清空历史）。 */
-    @SuppressWarnings("unchecked")
-    private void saveCustomerAddresses(String customerCode, Object addressesRaw) {
-        if (customerCode == null || customerCode.isBlank()) return;
-        if (!(addressesRaw instanceof java.util.List<?> list)) return;
-        jdbcTemplate.update("DELETE FROM base_customer_address WHERE customer_code = ?", customerCode);
-        int sort = 0;
-        boolean hasDefault = false;
-        for (Object o : list) {
-            if (!(o instanceof Map<?, ?> raw)) continue;
-            Map<String, Object> row = (Map<String, Object>) raw;
-            String detail = String.valueOf(row.getOrDefault("detailAddress", "")).trim();
-            if (detail.isEmpty()) continue; // 空行跳过
-            boolean isDefault = Boolean.TRUE.equals(row.get("isDefault")) && !hasDefault;
-            if (isDefault) hasDefault = true;
-            jdbcTemplate.update("""
-                INSERT INTO base_customer_address
-                (address_id, customer_code, address_name, contact_name, contact_mobile,
-                 province, city, district, detail_address, longitude, latitude,
-                 is_default, sort_order, remark, status)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'NORMAL')
-                """,
-                genId("ADDR"), customerCode,
-                str(row.get("addressName")), str(row.get("contactName")), str(row.get("contactMobile")),
-                str(row.get("province")), str(row.get("city")), str(row.get("district")),
-                detail,
-                parseDecimalOrNull(row.get("longitude")), parseDecimalOrNull(row.get("latitude")),
-                isDefault ? 1 : 0, ++sort, str(row.get("remark"))
-            );
-        }
-    }
-
     private static String str(Object v) { return v == null ? "" : String.valueOf(v).trim(); }
-
-    private static java.math.BigDecimal parseDecimalOrNull(Object v) {
-        if (v == null) return null;
-        String s = String.valueOf(v).trim();
-        if (s.isEmpty()) return null;
-        try { return new java.math.BigDecimal(s); } catch (Exception e) { return null; }
-    }
 
     /** 查询客户全部地址（含冗余的主地址，若子表为空则从主表回退） */
     @RequirePerm(value = "base.customer.view", name = "查看")
@@ -984,41 +916,6 @@ public class BaseController {
             out.put(sb.toString(), e.getValue());
         }
         return out;
-    }
-
-    private void fillCustomerEntity(BaseCustomer entity, Map<String, Object> request) {
-        entity.setCustomerCode((String) request.getOrDefault("customerCode", entity.getCustomerId()));
-        entity.setCustomerName((String) request.getOrDefault("customerName", "新客户"));
-        if (request.containsKey("channelType")) entity.setChannelType((String) request.get("channelType"));
-        if (request.containsKey("contactName")) entity.setContactName((String) request.get("contactName"));
-        if (request.containsKey("mobile")) entity.setMobile((String) request.get("mobile"));
-        if (request.containsKey("territory")) entity.setTerritory((String) request.get("territory"));
-        if (request.containsKey("routeLine")) entity.setRouteLine((String) request.get("routeLine"));
-        if (request.containsKey("salesman")) entity.setSalesman((String) request.get("salesman"));
-        if (request.containsKey("customerLevel")) entity.setCustomerLevel((String) request.get("customerLevel"));
-        if (request.containsKey("creditLimit")) entity.setCreditLimit(new java.math.BigDecimal(String.valueOf(request.getOrDefault("creditLimit", "0"))));
-        if (request.containsKey("invoiceTitle")) entity.setInvoiceTitle((String) request.get("invoiceTitle"));
-        if (request.containsKey("taxNo")) entity.setTaxNo((String) request.get("taxNo"));
-        if (request.containsKey("shippingAddress")) entity.setShippingAddress((String) request.get("shippingAddress"));
-        if (request.containsKey("priceGroupCode")) entity.setPriceGroupCode((String) request.get("priceGroupCode"));
-        if (request.containsKey("longitude")) {
-            Object v = request.get("longitude");
-            if (v == null || String.valueOf(v).isBlank()) entity.setLongitude(null);
-            else try { entity.setLongitude(new java.math.BigDecimal(String.valueOf(v))); } catch (Exception e) { entity.setLongitude(null); }
-        }
-        if (request.containsKey("latitude")) {
-            Object v = request.get("latitude");
-            if (v == null || String.valueOf(v).isBlank()) entity.setLatitude(null);
-            else try { entity.setLatitude(new java.math.BigDecimal(String.valueOf(v))); } catch (Exception e) { entity.setLatitude(null); }
-        }
-        // 账期设置（按规范）
-        if (request.containsKey("settlementType")) entity.setSettlementType((String) request.get("settlementType"));
-        if (request.containsKey("termType")) entity.setTermType((String) request.get("termType"));
-        if (request.containsKey("termDays")) entity.setTermDays(parseInt(request.get("termDays")));
-        if (request.containsKey("cutoffDay")) entity.setCutoffDay(String.valueOf(request.get("cutoffDay")));
-        if (request.containsKey("paymentDay")) entity.setPaymentDay(String.valueOf(request.get("paymentDay")));
-        if (request.containsKey("paymentMode")) entity.setPaymentMode((String) request.get("paymentMode"));
-        if (request.containsKey("termMonths")) entity.setTermMonths(parseInt(request.get("termMonths")));
     }
 
     // ========== 供应商资料 ==========
@@ -1657,158 +1554,24 @@ public class BaseController {
             @RequestParam String goodsCode,
             @RequestParam(required = false) String customerCode,
             @RequestParam(required = false, defaultValue = "1") Integer unitLevel) {
-
-        int level = (unitLevel == null || unitLevel < 1 || unitLevel > 3) ? 1 : unitLevel;
+        com.erp.sales.SalesPriceService.PriceQuote quote =
+                salesPriceService.resolve(goodsCode, customerCode, unitLevel);
         Map<String, Object> out = new java.util.HashMap<>();
-        out.put("goodsCode", goodsCode);
-        out.put("customerCode", customerCode);
-        out.put("unitLevel", level);
-
-        // ① 客户专属价（来源单必须已审核，与客户价格查询口径一致）
-        java.math.BigDecimal customerPrice = queryCustomerUnitPrice(goodsCode, customerCode, level);
-        out.put("customerPrice", customerPrice);
-
-        // ② 价格组价（客户未关联价格组、或价格组本身停用时为 null）
-        String priceGroupCode = lookupCustomerPriceGroup(customerCode);
-        out.put("priceGroupCode", priceGroupCode);
-        java.math.BigDecimal groupPrice = queryPriceGroupUnitPrice(goodsCode, priceGroupCode, level);
-        out.put("priceGroupPrice", groupPrice);
-
-        // ③ 商品标价
-        java.math.BigDecimal standardPrice = queryGoodsUnitStandardPrice(goodsCode, level);
-        out.put("standardPrice", standardPrice);
-
-        // 命中判定：> 0 才算设了价（0 视为未设价，与价格组模块既有口径一致）
-        java.math.BigDecimal finalPrice;
-        String source;
-        String sourceText;
-        if (isPositive(customerPrice)) {
-            finalPrice = customerPrice; source = "CUSTOMER"; sourceText = "客户专属价";
-        } else if (isPositive(groupPrice)) {
-            finalPrice = groupPrice; source = "PRICE_GROUP";
-            sourceText = "价格组" + (priceGroupCode == null ? "" : " " + priceGroupCode);
-        } else if (isPositive(standardPrice)) {
-            finalPrice = standardPrice; source = "GOODS_STANDARD"; sourceText = "商品标价";
-        } else {
-            finalPrice = java.math.BigDecimal.ZERO; source = "NONE"; sourceText = "未设价";
-        }
-        out.put("price", finalPrice);
-        out.put("priceSource", source);
-        out.put("priceSourceText", sourceText);
-        // 客户价/价格组价/标准价均按销售价相关字段权限脱敏；最终取价 price 随 VIEW_SALE_PRICE
+        out.put("goodsCode", quote.goodsCode());
+        out.put("customerCode", quote.customerCode());
+        out.put("unitLevel", quote.unitLevel());
+        out.put("customerPrice", quote.customerPrice());
+        out.put("priceGroupCode", quote.priceGroupCode());
+        out.put("priceGroupPrice", quote.priceGroupPrice());
+        out.put("standardPrice", quote.standardPrice());
+        out.put("price", quote.price());
+        out.put("priceSource", quote.priceSource());
+        out.put("priceSourceText", quote.priceSourceText());
         fieldMasker.mask(out, java.util.Map.of("price", "VIEW_SALE_PRICE"));
-        // 脱敏后最终价也要与可见性对齐：三级价都不可见时 price 置 null
         boolean anyVisible = out.get("customerPrice") != null || out.get("priceGroupPrice") != null
                 || out.get("standardPrice") != null;
         if (!anyVisible) out.put("price", null);
         return ApiResponse.ok(out);
-    }
-
-    private static boolean isPositive(java.math.BigDecimal v) {
-        return v != null && v.signum() > 0;
-    }
-
-    /** ① 客户专属价：唯一键保证最多一条；要求生效中且来源调整单已审核 */
-    private java.math.BigDecimal queryCustomerUnitPrice(String goodsCode, String customerCode, int level) {
-        if (customerCode == null || customerCode.isBlank()) return null;
-        try {
-            java.util.List<Map<String, Object>> rows = jdbcTemplate.queryForList("""
-                    SELECT i.price FROM base_customer_price_item i
-                    WHERE i.customer_code = ? AND i.goods_code = ? AND i.unit_level = ?
-                      AND i.is_active = TRUE
-                      AND EXISTS (SELECT 1 FROM base_customer_price_adjust h
-                                  WHERE h.adjust_no = i.adjust_no AND h.status = 'APPROVED')
-                    LIMIT 1
-                    """, customerCode, goodsCode, level);
-            return firstDecimal(rows, "price");
-        } catch (Exception e) {
-            return null;   // 表缺失时不阻断开单，降级取下一级
-        }
-    }
-
-    /** 取客户档案关联的价格组编码；价格组本身被停用则返回 null（视为未关联） */
-    private String lookupCustomerPriceGroup(String customerCode) {
-        if (customerCode == null || customerCode.isBlank()) return null;
-        try {
-            java.util.List<Map<String, Object>> rows = jdbcTemplate.queryForList("""
-                    SELECT c.price_group_code FROM base_customer c
-                    JOIN base_price_group g ON g.price_group_code = c.price_group_code
-                    WHERE (c.customer_code = ? OR c.customer_id = ?)
-                      AND g.enabled = TRUE AND g.status = 'NORMAL'
-                    LIMIT 1
-                    """, customerCode, customerCode);
-            if (rows.isEmpty()) return null;
-            Object v = rows.get(0).get("price_group_code");
-            if (v == null) v = rows.get(0).get("PRICE_GROUP_CODE");
-            String code = v == null ? "" : String.valueOf(v).trim();
-            return code.isEmpty() ? null : code;
-        } catch (Exception e) {
-            return null;
-        }
-    }
-
-    /** ② 价格组价：要求生效中 */
-    private java.math.BigDecimal queryPriceGroupUnitPrice(String goodsCode, String priceGroupCode, int level) {
-        if (priceGroupCode == null || priceGroupCode.isBlank()) return null;
-        try {
-            java.util.List<Map<String, Object>> rows = jdbcTemplate.queryForList("""
-                    SELECT price FROM base_price_group_item
-                    WHERE price_group_code = ? AND goods_code = ? AND unit_level = ?
-                      AND is_active = TRUE
-                    LIMIT 1
-                    """, priceGroupCode, goodsCode, level);
-            return firstDecimal(rows, "price");
-        } catch (Exception e) {
-            return null;
-        }
-    }
-
-    /**
-     * ③ 商品标价：从 unit_config JSON 取对应单位的 standardPrice。
-     * 口径与 PriceGroupExtController.extractUnitStandardPrice 一致 ——
-     * 索引 = level-1；小单位（level 1）在缺失或为 0 时兜底 base_goods.standard_price。
-     */
-    private java.math.BigDecimal queryGoodsUnitStandardPrice(String goodsCode, int level) {
-        BaseGoods g = goodsService.getOne(new QueryWrapper<BaseGoods>()
-                .eq("goods_code", goodsCode).or().eq("goods_id", goodsCode));
-        if (g == null) return null;
-        java.math.BigDecimal fallback = g.getStandardPrice();
-
-        java.math.BigDecimal fromConfig = null;
-        String raw = g.getUnitConfig();
-        if (raw != null && raw.trim().startsWith("[")) {
-            try {
-                java.util.List<Map<String, Object>> units =
-                        new com.fasterxml.jackson.databind.ObjectMapper().readValue(raw, java.util.List.class);
-                int idx = level - 1;
-                if (idx >= 0 && idx < units.size()) {
-                    Map<String, Object> u = units.get(idx);
-                    // 该单位被停用时不取它的价（停用单位的 standardPrice 常是占位 0）
-                    Object en = u.get("enabled");
-                    boolean enabled = idx == 0 || en == null || Boolean.TRUE.equals(en) || "true".equals(String.valueOf(en));
-                    if (enabled) {
-                        Object p = u.get("standardPrice");
-                        if (p != null) {
-                            try { fromConfig = new java.math.BigDecimal(String.valueOf(p)); }
-                            catch (NumberFormatException ignore) { /* 保持 null */ }
-                        }
-                    }
-                }
-            } catch (Exception ignore) { /* 解析失败走兜底 */ }
-        }
-        if (isPositive(fromConfig)) return fromConfig;
-        // 仅小单位可兜底商品档案基本单位标价；中/大单位没配就是没配
-        return level == 1 ? fallback : fromConfig;
-    }
-
-    private static java.math.BigDecimal firstDecimal(java.util.List<Map<String, Object>> rows, String key) {
-        if (rows.isEmpty()) return null;
-        Object v = rows.get(0).get(key);
-        if (v == null) v = rows.get(0).get(key.toUpperCase(java.util.Locale.ROOT));
-        if (v == null) return null;
-        if (v instanceof java.math.BigDecimal b) return b;
-        try { return new java.math.BigDecimal(String.valueOf(v)); }
-        catch (NumberFormatException e) { return null; }
     }
 
     /** 单个商品的库存汇总。V1.0 无锁定库存表，可用库存 = 当前库存。 */

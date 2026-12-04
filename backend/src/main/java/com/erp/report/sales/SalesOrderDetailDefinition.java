@@ -140,7 +140,7 @@ public class SalesOrderDetailDefinition implements ReportDefinition {
 
         if (!windowPath) {
             var scope = dataScope.target()
-                    .warehouse("po.warehouse").customer("po.customer").salesman("po.salesman")
+                    .warehouse("po.warehouse").customer("po.customer").salesman("po.salesman", "po.salesman_code")
                     .creator("po.creator_name")
                     .goodsColumn("d.goods_code")
                     .build();
@@ -156,7 +156,7 @@ public class SalesOrderDetailDefinition implements ReportDefinition {
         // 窗口路径：头级 / 行级两套数据范围
         var hdrScope = dataScope.target()
                 .warehouse("po.warehouse").customer("po.customer")
-                .salesman("po.salesman").creator("po.creator_name").build();
+                .salesman("po.salesman", "po.salesman_code").creator("po.creator_name").build();
         var lineScope0 = dataScope.target().goodsColumn("d0.goods_code").build();
         var lineScope = dataScope.target().goodsColumn("d.goods_code").build();
         if (hdrScope.isDenyAll() || lineScope0.isDenyAll() || lineScope.isDenyAll()) {
@@ -487,7 +487,7 @@ public class SalesOrderDetailDefinition implements ReportDefinition {
         appendHeaderFilters(req, fw, innerArgs, "po", "bc");
         appendLineFilters(req, fw, innerArgs, "d", "g");
         var scope = dataScope.target()
-                .warehouse("po.warehouse").customer("po.customer").salesman("po.salesman")
+                .warehouse("po.warehouse").customer("po.customer").salesman("po.salesman", "po.salesman_code")
                 .creator("po.creator_name")
                 .goodsColumn("d.goods_code")
                 .build();

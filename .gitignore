@@ -4,6 +4,7 @@ Thumbs.db
 .vscode/
 .idea/
 .claude/
+.workbuddy/
 
 # Java / Maven
 backend/target/
@@ -25,6 +26,7 @@ logs/
 temp/
 backend/data/
 backend-run.log
+development/06-testing/runtime/
 
 # 隔离冒烟产物（根 data/ 下有受控种子库 erp-v1.mv.db，只忽略冒烟/临时项）
 /data/erp-smoke-init*.db

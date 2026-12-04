@@ -43,11 +43,14 @@ public class ArInitService {
     private final JdbcTemplate jdbc;
     private final InitSupport support;
     private final BillNoGenerator billNoGenerator;
+    private final com.erp.finance.account.CustomerAccountService customerAccountService;
 
-    public ArInitService(JdbcTemplate jdbc, InitSupport support, BillNoGenerator billNoGenerator) {
+    public ArInitService(JdbcTemplate jdbc, InitSupport support, BillNoGenerator billNoGenerator,
+                         com.erp.finance.account.CustomerAccountService customerAccountService) {
         this.jdbc = jdbc;
         this.support = support;
         this.billNoGenerator = billNoGenerator;
+        this.customerAccountService = customerAccountService;
     }
 
     // ==================== 状态 / 分页 ====================
@@ -259,13 +262,16 @@ public class ArInitService {
             String arId = "AR" + UUID.randomUUID().toString().replace("-", "").substring(0, 12).toUpperCase();
             String sourceBill = InitConst.PREFIX_AR + "-" + postNo + "-" + seq;
             BigDecimal amount = TmsUtil.toBd(line.get("arAmount"));
-            jdbc.update("INSERT INTO fin_ar(ar_id, ar_no, source_bill, customer, salesman, ar_amount, " +
+            String salesman = TmsUtil.str(line.get("salesman"));
+            String salesmanCode = resolveSalesmanCode(salesman);
+            jdbc.update("INSERT INTO fin_ar(ar_id, ar_no, source_bill, customer, salesman, salesman_code, ar_amount, " +
                             "received_amount, unreceived_amount, due_date, overdue_days, invoice_status, " +
                             "status, reconcile_status, created_at) " +
-                            "VALUES (?,?,?,?,?,?,0,?,?,0,'未开票','UNVERIFIED','未对账',?)",
+                            "VALUES (?,?,?,?,?,?,?,0,?,?,0,'未开票','UNVERIFIED','未对账',?)",
                     arId, arNo, sourceBill,
-                    TmsUtil.str(line.get("customerName")), nullIfEmpty(TmsUtil.str(line.get("salesman"))),
+                    TmsUtil.str(line.get("customerName")), nullIfEmpty(salesman), nullIfEmpty(salesmanCode),
                     amount, amount, dueDate, Date.valueOf(today));
+            customerAccountService.postArForming(arNo);
             jdbc.update("UPDATE fin_ar_init SET posted='Y', post_no=?, generated_ar_no=? WHERE line_id=?",
                     postNo, arNo, line.get("lineId"));
             total = total.add(amount);
@@ -313,6 +319,7 @@ public class ArInitService {
         for (Map<String, Object> line : lines) {
             String arNo = TmsUtil.str(line.get("generatedArNo"));
             if (!arNo.isEmpty()) {
+                customerAccountService.deleteArForming(arNo);
                 jdbc.update("DELETE FROM fin_ar WHERE ar_no=?", arNo);
             }
             jdbc.update("UPDATE fin_ar_init SET posted='N', post_no=NULL, generated_ar_no=NULL WHERE line_id=?",
@@ -391,6 +398,18 @@ public class ArInitService {
             }
         }
         return p;
+    }
+
+    private String resolveSalesmanCode(String salesman) {
+        if (salesman == null || salesman.isBlank()) return null;
+        List<String> codes = jdbc.queryForList(
+                "SELECT employee_code FROM base_employee WHERE employee_name = ?", String.class, salesman);
+        if (codes.size() != 1) {
+            throw new IllegalArgumentException(codes.isEmpty()
+                    ? "应收期初业务员未匹配人员档案，请先核对：" + salesman
+                    : "应收期初业务员姓名不唯一，请先按工号核对：" + salesman);
+        }
+        return codes.get(0);
     }
 
     private Map<String, Object> lookupCustomer(String code) {

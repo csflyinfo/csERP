@@ -11,7 +11,7 @@ import java.util.Set;
  * {@link #get()} 取当前人，不再各自解析 SecurityContext / request 属性。
  *
  * <p>多角色：一个用户可挂多个角色（sys_user_role_rel），功能/数据权限取并集；
- * {@code primaryRoleCode} 仅用于展示名与默认数据范围。appType 区分 ERP/WMS_PDA/DRIVER 三端。
+ * {@code primaryRoleCode} 仅用于展示名与默认数据范围。appType 区分 ERP/WMS_PDA/DRIVER/SALES_APP 四端。
  */
 public final class CurrentUser {
 
@@ -22,8 +22,8 @@ public final class CurrentUser {
             String employeeId,
             Set<String> roleCodes,
             String primaryRoleCode,
-            String appType,       // ERP / WMS_PDA / DRIVER
-            String warehouseId    // PDA 登录时选择的仓库，其他端可为空
+            String appType,       // ERP / WMS_PDA / DRIVER / SALES_APP
+            String warehouseId    // PDA/业务员端登录时选择的仓库，其他端可为空
     ) {
         public boolean hasRole(String code) {
             return code != null && roleCodes.contains(code);
@@ -36,6 +36,10 @@ public final class CurrentUser {
 
         public boolean isPda() {
             return "WMS_PDA".equals(appType);
+        }
+
+        public boolean isSalesApp() {
+            return "SALES_APP".equals(appType);
         }
     }
 

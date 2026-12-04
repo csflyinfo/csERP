@@ -31,7 +31,8 @@ public class JwtAuthFilter extends OncePerRequestFilter {
             "/auth/sms/send",
             "/actuator/health",
             "/tms/app/login",
-            "/wms/app/login"
+            "/wms/app/login",
+            "/sales/app/login"
     );
 
     private final JwtUtil jwtUtil;

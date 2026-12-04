@@ -1,6 +1,7 @@
 package com.erp.finance.account;
 
 import com.erp.common.util.BillNoGenerator;
+import com.erp.finance.ArSettlementLockService;
 import com.erp.finance.dayclose.BizDayCloseGuard;
 import com.erp.finance.gl.GlHookService;
 import com.erp.system.OperationLogService;
@@ -57,16 +58,19 @@ public class AdvanceWriteoffService {
     private final GlHookService glHooks;
     private final BizDayCloseGuard dayCloseGuard;
     private final OperationLogService opLog;
+    private final ArSettlementLockService settlementLocks;
 
     public AdvanceWriteoffService(JdbcTemplate jdbc, BillNoGenerator billNoGen,
                                   CustomerAccountService accounts, GlHookService glHooks,
-                                  BizDayCloseGuard dayCloseGuard, OperationLogService opLog) {
+                                  BizDayCloseGuard dayCloseGuard, OperationLogService opLog,
+                                  ArSettlementLockService settlementLocks) {
         this.jdbc = jdbc;
         this.billNoGen = billNoGen;
         this.accounts = accounts;
         this.glHooks = glHooks;
         this.dayCloseGuard = dayCloseGuard;
         this.opLog = opLog;
+        this.settlementLocks = settlementLocks;
     }
 
     // ==================== 列表 / 详情 ====================
@@ -388,6 +392,7 @@ public class AdvanceWriteoffService {
                 throw new IllegalArgumentException("应收单 " + arNo + " 不存在，不能核销");
             }
             Map<String, Object> ar = ars.get(0);
+            settlementLocks.assertNormal(arNo);
             assertArBelongsToCustomer(ar, customerCode, customerName, arNo);
             BigDecimal unreceived = nz(TmsUtil.toBd(ar.get("unreceivedAmount")));
             if (writeoffAmount.compareTo(unreceived) > 0) {

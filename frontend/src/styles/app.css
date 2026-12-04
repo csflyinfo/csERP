@@ -60,9 +60,42 @@ button, input, select, textarea { font: inherit; }
 .lvl2.on { background: #fff; border: 1px solid #93c5fd; color: var(--primary); font-weight: 900; }
 .main { grid-row: 2; min-width: 0; overflow: hidden; display:flex; flex-direction:column; }
 .tabbar{height:38px;background:#fff;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:6px;padding:0 10px;overflow:auto;flex:0 0 auto}.top-tab{height:28px;display:flex;align-items:center;gap:8px;border:1px solid var(--line);background:#f8fbff;border-radius:8px;padding:0 10px;color:#174b7d;white-space:nowrap;cursor:pointer}.top-tab.active{background:var(--primary);border-color:var(--primary);color:#fff}.tab-close{border:0;background:transparent;color:inherit;cursor:pointer;font-size:16px;line-height:1;padding:0 2px}.content { flex:1; overflow: auto; padding: 6px 10px; display: flex; flex-direction: column; }
+/* 响应式应用壳：窄屏导航改为抽屉，顶栏固定功能不压缩、不溢出视口。 */
+.top { min-width: 0; }
+.brand { flex: 0 1 210px; min-width: 0; }
+.brand-name, .env-badge { overflow: hidden; text-overflow: ellipsis; }
+.mark { flex: 0 0 30px; }
+.hamb, .topbtn, .user-menu-wrap { flex: 0 0 auto; }
+.hamb { padding: 0; }
+.topbtn, .user { white-space: nowrap; }
+.shell.menu-collapsed { grid-template-columns: minmax(0, 1fr); }
+.shell.menu-collapsed .top, .shell.menu-collapsed .main { grid-column: 1; }
+.side-backdrop { display: none; }
+@media (max-width: 768px) {
+  .shell { grid-template-columns: minmax(0, 1fr); }
+  .top { grid-column: 1; gap: 6px; padding: 0 8px; }
+  .brand { width: auto; }
+  .main { grid-column: 1; }
+  .side {
+    position: fixed; z-index: 70; top: 48px; bottom: 0; left: 0;
+    width: min(280px, 85vw); box-shadow: 12px 0 32px rgba(18, 56, 95, .18);
+  }
+  .side-backdrop {
+    display: block; position: fixed; z-index: 65; inset: 48px 0 0;
+    border: 0; padding: 0; background: rgba(15, 35, 60, .28);
+  }
+}
+@media (max-width: 520px) {
+  .brand { flex: 0 0 auto; }
+  .brand-name, .user-name { display: none; }
+  .topbtn { padding: 0 8px; }
+  .user { gap: 4px; padding: 0 4px; }
+}
 .filter { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 8px 10px; display: flex; gap: 8px; align-items: end; flex-wrap: wrap; margin-bottom: 8px; }
 .query-inline { display:flex; gap:8px; align-items:end; flex-wrap:wrap; margin:4px 0 8px; padding:0; }
-.page-ops { display:flex; justify-content:flex-end; gap:6px; margin:0 0 6px; }
+.page-ops { display:flex; justify-content:flex-end; flex-wrap:wrap; gap:6px; margin:0 0 6px; }
+.page-ops > * { flex:0 0 auto; }
+.page-ops .btn { white-space:nowrap; }
 .tips-inline { display:flex; gap:14px; flex-wrap:wrap; margin:0 0 6px; color:#9a3412; }
 .fi label, .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 2px; font-weight: 800; }
 .fi input, .fi select, .field input, .field select, .field textarea { height: 30px; border: 1px solid #d7e5f6; border-radius: 8px; padding: 0 10px; background: #fff; min-width: 138px; width: 100%; }

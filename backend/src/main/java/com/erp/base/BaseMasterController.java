@@ -15,6 +15,7 @@ import com.erp.common.security.PermissionService;
 import com.erp.common.security.ProgrammaticPerm;
 import com.erp.common.security.RequirePerm;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -121,12 +122,25 @@ public class BaseMasterController {
             List.of("type_id", "type_code", "type_name", "sort_order", "remark", "status"),
             List.of("type_name", "sort_order", "remark", "status"))),
         Map.entry("fundAccount", new MasterSpec("base_fund_account", "fund_account_id", "fund_account_code",
-                List.of("fund_account_id", "fund_account_code", "fund_account_name", "parent_code", "account_type", "balance", "remark", "is_system", "status", "gl_account_code"),
-                List.of("fund_account_name", "parent_code", "account_type", "balance", "remark", "status", "gl_account_code"))),
+                List.of("fund_account_id", "fund_account_code", "fund_account_name", "parent_code", "account_type",
+                        "balance", "remark", "is_system", "status", "gl_account_code", "sales_app_enabled",
+                        "sales_app_payment_method", "sales_app_sort_order", "sales_app_qr_url",
+                        "sales_app_qr_object_key", "sales_app_account_name", "sales_app_account_no",
+                        "sales_app_instruction", "sales_app_proof_required"),
+                List.of("fund_account_name", "parent_code", "account_type", "balance", "remark", "status",
+                        "gl_account_code", "sales_app_enabled", "sales_app_payment_method", "sales_app_sort_order",
+                        "sales_app_qr_url", "sales_app_qr_object_key", "sales_app_account_name",
+                        "sales_app_account_no", "sales_app_instruction", "sales_app_proof_required"))),
         Map.entry("priceGroup", new MasterSpec("base_price_group", "price_group_id", "price_group_code",
                 List.of("price_group_id", "price_group_code", "price_group_name", "enabled", "sort_order", "remark", "is_system", "status"),
                 List.of("price_group_name", "sort_order", "remark")))
     );
+
+    /** 内置资金账户仅开放这些 APP 配置列；财务身份、余额、状态和内置标记仍不可改。 */
+    private static final List<String> SYSTEM_FUND_APP_COLUMNS = List.of(
+            "sales_app_enabled", "sales_app_payment_method", "sales_app_sort_order",
+            "sales_app_qr_url", "sales_app_qr_object_key", "sales_app_account_name",
+            "sales_app_account_no", "sales_app_instruction", "sales_app_proof_required");
 
     // ============================================================
     // 分页
@@ -381,6 +395,16 @@ public class BaseMasterController {
         // PRD-28 卡片7：资金账户余额按账户余额字段权限脱敏（注册表未绑定裸 key balance，显式映射）
         if ("fundAccount".equals(moduleCode)) {
             fieldMasker.mask(mapped, Map.of("balance", "VIEW_FUND_ACCOUNT_BALANCE"));
+            Map<String, List<String>> bindings = new HashMap<>();
+            jdbcTemplate.query("SELECT fund_account_id,employee_id FROM sales_app_employee_fund_account "
+                            + "WHERE status='NORMAL' ORDER BY employee_id",
+                    rs -> {
+                        bindings.computeIfAbsent(rs.getString(1), key -> new ArrayList<>()).add(rs.getString(2));
+                    });
+            for (Map<String, Object> row : mapped) {
+                row.put("salesAppEmployeeIds", bindings.getOrDefault(
+                        String.valueOf(row.getOrDefault("fundAccountId", "")), List.of()));
+            }
         }
         // 前端通用过滤/分页由 PageResult.of 兜底
         return ApiResponse.ok(PageResult.of(mapped, request));
@@ -391,6 +415,7 @@ public class BaseMasterController {
     // ============================================================
     @ProgrammaticPerm("按 body.moduleCode 分派 MASTER_MENU：add 模式校验 <menu>.add，edit 模式校验 <menu>.edit（guardMaster）")
     @PostMapping("/save")
+    @Transactional
     public ApiResponse<Map<String, Object>> save(@RequestBody Map<String, Object> request) {
         String moduleCode = String.valueOf(request.getOrDefault("moduleCode", "base.master"));
         // 前端 BaseInfoDrawer 统一显式传 mode=add|edit（见模块 API save 端点约定）
@@ -407,6 +432,7 @@ public class BaseMasterController {
         // 前端 mode（'add' / 'edit'）显式传入时优先按此判定；未传则退化为按 id 存在与否判断
         String mode = trimOrEmpty(request.get("mode"));
         boolean isEditIntent = "edit".equalsIgnoreCase(mode) || !id.isEmpty();
+        if ("fundAccount".equals(moduleCode)) validateSalesAppConfig(request);
         // 线路：新建时必须显式指定编码，不再自动生成（按业务要求编码由用户维护）
         if ("routeLine".equals(moduleCode) && !isEditIntent && code.isEmpty()) {
             return ApiResponse.fail("400", "线路编码不能为空");
@@ -448,14 +474,17 @@ public class BaseMasterController {
         }
 
         if (exists) {
-            // 系统默认记录不允许通过 save 修改；priceGroup 例外（允许改名/排序/备注，enabled 走独立端点）
-            if (!"priceGroup".equals(moduleCode)) {
+            boolean systemFundAccount = "fundAccount".equals(moduleCode) && isSystemRecord(moduleCode, code);
+            // 系统默认记录原则上不允许修改；priceGroup 有既有例外。
+            // 内置资金账户只开放 APP 收款配置，编码/名称/余额/状态/is_system 等财务字段继续保护。
+            if (!"priceGroup".equals(moduleCode) && !systemFundAccount) {
                 rejectIfSystem(moduleCode, code, "编辑");
             }
             // 更新
             List<String> setCols = new ArrayList<>();
             List<Object> args = new ArrayList<>();
             for (String col : spec.nonKeyColumns()) {
+                if (systemFundAccount && !SYSTEM_FUND_APP_COLUMNS.contains(col)) continue;
                 String key = toCamelCase(col);
                 if (request.containsKey(key)) {
                     setCols.add(col + " = ?");
@@ -467,7 +496,8 @@ public class BaseMasterController {
                 jdbcTemplate.update("UPDATE " + spec.table() + " SET " + String.join(", ", setCols)
                         + " WHERE " + spec.codeCol() + " = ?", args.toArray());
             }
-            log("base." + moduleCode, "UPDATE", code, "更新" + moduleCode);
+            log("base." + moduleCode, "UPDATE", code,
+                    systemFundAccount ? "更新内置资金账户 APP 配置" : "更新" + moduleCode);
         } else {
             // 插入
             if (id.isEmpty()) id = genId(moduleCode);
@@ -499,7 +529,56 @@ public class BaseMasterController {
         if ("counterparty".equals(moduleCode)) {
             syncCounterpartyChildren(code, request);
         }
+        if ("fundAccount".equals(moduleCode)) {
+            syncSalesAppFundBindings(code, request);
+        }
         return ApiResponse.ok(GenericResult.row(codeCamel, code, "success", true));
+    }
+
+    /** APP 收款默认关闭；一旦启用，支付方式与至少一名有效业务员必须由后台明确配置。 */
+    private void validateSalesAppConfig(Map<String, Object> request) {
+        if (!parseBool(request.get("salesAppEnabled"))) return;
+        String method = trimOrEmpty(request.get("salesAppPaymentMethod")).toUpperCase(Locale.ROOT);
+        if (!List.of("CASH", "WECHAT", "ALIPAY", "BANK").contains(method)) {
+            throw new IllegalArgumentException("APP 收款方式必须为现金、微信、支付宝或银行卡");
+        }
+        if (salesAppEmployeeIds(request).isEmpty()) {
+            throw new IllegalArgumentException("启用 APP 收款前必须至少绑定一名业务员");
+        }
+    }
+
+    private List<String> salesAppEmployeeIds(Map<String, Object> request) {
+        Object raw = request.get("salesAppEmployeeIds");
+        if (!(raw instanceof List<?> list)) return List.of();
+        if (list.size() > 200) throw new IllegalArgumentException("单个账户最多绑定 200 名业务员");
+        java.util.LinkedHashSet<String> ids = new java.util.LinkedHashSet<>();
+        for (Object item : list) {
+            String employeeId = trimOrEmpty(item);
+            if (employeeId.isEmpty()) continue;
+            if (!ids.add(employeeId)) continue;
+            Integer count = jdbcTemplate.queryForObject("SELECT COUNT(*) FROM base_employee "
+                            + "WHERE employee_id=? AND status='NORMAL' AND is_salesman=TRUE",
+                    Integer.class, employeeId);
+            if (count == null || count == 0) {
+                throw new IllegalArgumentException("绑定的业务员不存在、已停用或不是业务员：" + employeeId);
+            }
+        }
+        return List.copyOf(ids);
+    }
+
+    private void syncSalesAppFundBindings(String accountCode, Map<String, Object> request) {
+        if (!request.containsKey("salesAppEmployeeIds")) return;
+        List<String> employeeIds = salesAppEmployeeIds(request);
+        String accountId = jdbcTemplate.queryForObject(
+                "SELECT fund_account_id FROM base_fund_account WHERE fund_account_code=?",
+                String.class, accountCode);
+        jdbcTemplate.update("DELETE FROM sales_app_employee_fund_account WHERE fund_account_id=?", accountId);
+        for (String employeeId : employeeIds) {
+            jdbcTemplate.update("INSERT INTO sales_app_employee_fund_account(binding_id,employee_id,"
+                            + "fund_account_id,status) VALUES(?,?,?,'NORMAL')",
+                    "SFB" + UUID.randomUUID().toString().replace("-", "").substring(0, 29).toUpperCase(),
+                    employeeId, accountId);
+        }
     }
 
     /** 覆盖式同步 counterparty 的银行账户与开票信息子表 */
@@ -934,26 +1013,30 @@ public class BaseMasterController {
 
     /** 若目标记录被标记为系统默认（is_system=true），拒绝对应操作。 */
     private void rejectIfSystem(String moduleCode, String bizId, String action) {
-        if (bizId == null || bizId.isBlank()) return;
+        if (isSystemRecord(moduleCode, bizId)) {
+            throw new IllegalArgumentException("系统默认记录不允许" + action);
+        }
+    }
+
+    private boolean isSystemRecord(String moduleCode, String bizId) {
+        if (bizId == null || bizId.isBlank()) return false;
         MasterSpec spec = SPECS.get(moduleCode);
-        if (spec == null || !spec.allColumns().contains("is_system")) return;
+        if (spec == null || !spec.allColumns().contains("is_system")) return false;
         try {
-            java.util.List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+            List<Map<String, Object>> rows = jdbcTemplate.queryForList(
                     "SELECT is_system FROM " + spec.table() + " WHERE "
                             + spec.codeCol() + " = ? OR " + spec.idCol() + " = ?",
                     bizId, bizId);
-            for (Map<String, Object> r : rows) {
-                Object v = r.get("IS_SYSTEM");
-                if (v == null) v = r.get("is_system");
-                if (v instanceof Boolean b && b) {
-                    throw new IllegalArgumentException("系统默认记录不允许" + action);
-                }
-                if (v != null && "true".equalsIgnoreCase(String.valueOf(v))) {
-                    throw new IllegalArgumentException("系统默认记录不允许" + action);
-                }
+            for (Map<String, Object> row : rows) {
+                Object value = row.get("IS_SYSTEM");
+                if (value == null) value = row.get("is_system");
+                if (value instanceof Boolean bool && bool) return true;
+                if (value != null && "true".equalsIgnoreCase(String.valueOf(value))) return true;
             }
+            return false;
         } catch (org.springframework.dao.DataAccessException e) {
-            // 表可能还没升级 is_system 列，忽略
+            // 表可能还没升级 is_system 列，按非内置记录处理，保留旧库兼容行为。
+            return false;
         }
     }
 
@@ -973,7 +1056,7 @@ public class BaseMasterController {
     /** 数值/布尔列的类型转换。 */
     private static Object coerce(String col, Object raw) {
         if (raw == null) return null;
-        if (col.equals("head_count") || col.equals("sort_order")) {
+        if (col.equals("head_count") || col.equals("sort_order") || col.equals("sales_app_sort_order")) {
             if (raw instanceof Number n) return n.intValue();
             String s = String.valueOf(raw).trim();
             try { return s.isEmpty() ? 0 : Integer.parseInt(s); } catch (NumberFormatException e) { return 0; }
@@ -983,7 +1066,8 @@ public class BaseMasterController {
             String s = String.valueOf(raw).trim();
             try { return s.isEmpty() ? 0.0 : Double.parseDouble(s); } catch (NumberFormatException e) { return 0.0; }
         }
-        if (col.equals("enabled") || col.startsWith("is_")) {
+        if (col.equals("enabled") || col.startsWith("is_") || col.startsWith("sales_app_")
+                && (col.endsWith("_enabled") || col.endsWith("_required"))) {
             if (raw instanceof Boolean b) return b;
             String s = String.valueOf(raw).trim().toLowerCase(Locale.ROOT);
             if (s.isEmpty()) return false;

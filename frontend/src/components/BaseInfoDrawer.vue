@@ -1,6 +1,6 @@
 <script setup>
 import { ref, watch, computed, onMounted } from 'vue'
-import { post, get } from '../api/client.js'
+import { post, get, upload } from '../api/client.js'
 import { getDict } from '../utils/dictionary.js'
 import SettlementPanel from './SettlementPanel.vue'
 
@@ -47,7 +47,11 @@ const titleMap = {
   priceGroup: '价格组',
 }
 
+const isSystemFundAccount = computed(() => props.moduleCode === 'fundAccount'
+  && props.mode === 'edit' && !!props.editData?._raw?.isSystem)
+
 const title = computed(() => {
+  if (isSystemFundAccount.value) return '内置资金账户 APP 配置'
   const t = titleMap[props.moduleCode] || '基础资料'
   const prefix = props.mode === 'view' ? '' : (props.mode === 'edit' ? '编辑' : '新建')
   const suffix = props.mode === 'view' ? '详情' : ''
@@ -82,6 +86,7 @@ async function loadEmployees() {
   try {
     const data = await post('/base/master/employee/page', { pageNo: 1, pageSize: 500, filters: {} })
     employeeList.value = (data.records || []).map(r => ({
+      id: r.employeeId || '',
       code: r.employeeCode || r.code,
       name: r.employeeName || r.name,
       isSalesman: !!r.isSalesman,
@@ -247,7 +252,7 @@ onMounted(() => {
   if (props.moduleCode === 'warehouse') loadEmployees()
   if (props.moduleCode === 'routeLine') loadEmployees()
   if (props.moduleCode === 'employee') { loadOwners(); loadDepartments(); loadEmployees() }
-  if (props.moduleCode === 'fundAccount') loadFundAccountParents()
+  if (props.moduleCode === 'fundAccount') { loadFundAccountParents(); loadEmployees() }
   if (props.moduleCode === 'counterparty') loadCounterpartyTypes()
   if (props.moduleCode === 'expenseType') loadExpenseTypeParents()
   if (props.moduleCode === 'territory') loadTerritoryParents()
@@ -261,7 +266,7 @@ watch(() => props.visible, (v) => {
   if (props.moduleCode === 'warehouse') loadEmployees()
   if (props.moduleCode === 'routeLine') loadEmployees()
   if (props.moduleCode === 'employee') { loadOwners(); loadDepartments(); loadEmployees() }
-  if (props.moduleCode === 'fundAccount') loadFundAccountParents()
+  if (props.moduleCode === 'fundAccount') { loadFundAccountParents(); loadEmployees() }
   if (props.moduleCode === 'counterparty') loadCounterpartyTypes()
   if (props.moduleCode === 'expenseType') loadExpenseTypeParents()
   if (props.moduleCode === 'territory') loadTerritoryParents()
@@ -337,7 +342,12 @@ function getDefaultForm() {
     case 'counterpartyType':
       return { typeCode: '', typeName: '' }
     case 'fundAccount':
-      return { fundAccountCode: '', fundAccountName: '', parentCode: '', accountType: '银行账户', balance: 0, remark: '' }
+      return {
+        fundAccountCode: '', fundAccountName: '', parentCode: '', accountType: '银行账户', balance: 0, remark: '',
+        salesAppEnabled: false, salesAppPaymentMethod: 'CASH', salesAppSortOrder: 100,
+        salesAppQrUrl: '', salesAppQrObjectKey: '', salesAppAccountName: '', salesAppAccountNo: '',
+        salesAppInstruction: '', salesAppProofRequired: false, salesAppEmployeeIds: [],
+      }
     case 'priceGroup':
       return { priceGroupCode: '', priceGroupName: '', enabled: true, sortOrder: 0, remark: '' }
     default:
@@ -427,6 +437,13 @@ function validate() {
   if (props.moduleCode === 'fundAccount' && props.mode === 'add' && !form.value.parentCode) {
     errors.parentCode = '上级账户不能为空'
   }
+  if (props.moduleCode === 'fundAccount' && form.value.salesAppEnabled) {
+    if (!['CASH', 'WECHAT', 'ALIPAY', 'BANK'].includes(form.value.salesAppPaymentMethod)) {
+      errors.salesAppPaymentMethod = '请选择 APP 收款方式'
+    } else if (!(form.value.salesAppEmployeeIds || []).length) {
+      errors.salesAppEmployeeIds = '启用 APP 收款前至少绑定一名业务员'
+    }
+  }
   // 线路：新建时编码必填
   if (props.moduleCode === 'routeLine' && props.mode === 'add' && !String(form.value.routeLineCode || '').trim()) {
     errors.routeLineCode = '线路编码不能为空'
@@ -447,6 +464,30 @@ function validate() {
   }
   formErrors.value = errors
   return Object.keys(errors).length === 0
+}
+
+const uploadingQr = ref(false)
+async function uploadQr(event) {
+  const file = event.target.files?.[0]
+  event.target.value = ''
+  if (!file || isReadonly.value) return
+  if (!form.value.fundAccountId) {
+    alert('请先保存资金账户，再在编辑窗口上传二维码')
+    return
+  }
+  const data = new FormData()
+  data.append('fundAccountId', form.value.fundAccountId)
+  data.append('file', file)
+  uploadingQr.value = true
+  try {
+    const result = await upload('/base/master/fund-account/qr', data)
+    form.value.salesAppQrUrl = result.url
+    form.value.salesAppQrObjectKey = result.objectKey
+  } catch (error) {
+    alert('二维码上传失败：' + (error.message || '未知错误'))
+  } finally {
+    uploadingQr.value = false
+  }
 }
 
 async function save() {
@@ -763,8 +804,24 @@ const fields = computed(() => {
         { key: 'fundAccountName', label: '账户名称', required: true },
         { key: 'accountType', label: '账户类型', type: 'select', options: ['现金', '银行账户', '在途', '第三方支付'] },
         { key: 'balance', label: '期初余额', type: 'number' },
+        { key: 'salesAppEnabled', label: 'APP 开放收款', type: 'checkbox' },
+        { key: 'salesAppPaymentMethod', label: 'APP 收款方式', type: 'select', options: [
+          { value: 'CASH', label: '现金（须交账）' },
+          { value: 'WECHAT', label: '微信（财务确认到账）' },
+          { value: 'ALIPAY', label: '支付宝（财务确认到账）' },
+          { value: 'BANK', label: '银行卡（财务确认到账）' },
+        ] },
+        { key: 'salesAppSortOrder', label: 'APP 排序', type: 'number' },
+        { key: 'salesAppEmployeeIds', label: '绑定业务员', type: 'multiselect', options: employeeList.value
+          .filter(e => e.isSalesman)
+          .map(e => ({ value: e.id, label: `${e.code}  ${e.name}${e.status === 'NORMAL' ? '' : '（已停用）'}` })) },
+        { key: 'salesAppQrUrl', label: '收款二维码', type: 'qrUpload' },
+        { key: 'salesAppAccountName', label: '收款户名' },
+        { key: 'salesAppAccountNo', label: '收款账号' },
+        { key: 'salesAppInstruction', label: '付款说明', type: 'textarea' },
+        { key: 'salesAppProofRequired', label: '凭证必传', type: 'checkbox' },
         { key: 'remark', label: '备注', type: 'textarea' },
-      ]
+      ].filter(f => !isSystemFundAccount.value || f.key.startsWith('salesApp'))
     case 'priceGroup':
       return [
         { key: 'priceGroupCode', label: '价格组编码', readonly: true },
@@ -874,6 +931,17 @@ watch(() => props.visible, async (v) => {
                 :disabled="typeof opt === 'object' && !!opt.disabled"
               >{{ typeof opt === 'object' ? opt.label : opt }}</option>
             </select>
+            <select v-else-if="f.type === 'multiselect'" v-model="form[f.key]" multiple :disabled="isReadonly">
+              <option v-for="opt in f.options" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+            </select>
+            <div v-else-if="f.type === 'qrUpload'" class="qr-config">
+              <img v-if="form.salesAppQrUrl" :src="form.salesAppQrUrl" alt="APP 收款二维码" />
+              <span v-else>未配置二维码；银行账号与户名仍可在 APP 展示。</span>
+              <input v-if="!isReadonly" type="file" accept="image/jpeg,image/png,image/gif,image/webp"
+                     :disabled="uploadingQr || !form.fundAccountId" @change="uploadQr" />
+              <small v-if="!form.fundAccountId">新建账户保存后才可上传</small>
+              <small v-else-if="uploadingQr">正在上传…</small>
+            </div>
             <div v-else-if="f.type === 'taxRate'" class="tax-rate-input">
               <input
                 v-model.number="form[f.key]"
@@ -1249,6 +1317,16 @@ watch(() => props.visible, async (v) => {
 .form-stack .field .checkbox-cell input[type=checkbox]:disabled {
   cursor: not-allowed;
 }
+
+.form-stack .field select[multiple] {
+  height: 112px;
+  padding: 5px;
+}
+.form-stack .field select[multiple] option { padding: 5px 7px; }
+.qr-config { display: flex; flex-direction: column; align-items: flex-start; gap: 7px; font-size: 12px; color: #606266; }
+.qr-config img { width: 104px; height: 104px; object-fit: contain; border: 1px solid #dcdfe6; border-radius: 8px; }
+.qr-config input { height: auto !important; padding: 0 !important; border: 0 !important; }
+.qr-config small { color: #909399; }
 
 /* ============ 往来单位右侧抽屉专用样式 ============ */
 .counterparty-drawer .modal-lite-body {

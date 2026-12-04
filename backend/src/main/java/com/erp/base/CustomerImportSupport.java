@@ -70,13 +70,19 @@ public class CustomerImportSupport {
         return n != null && n > 0;
     }
 
-    /** 业务员按姓名匹配：须在职正常且具备业务员身份。 */
-    public boolean salesmanExists(String name) {
-        Integer n = jdbcTemplate.queryForObject(
-                "SELECT COUNT(1) FROM base_employee WHERE employee_name = ? "
+    /** 业务员按姓名唯一匹配：须在职正常且具备业务员身份，返回人员编号。 */
+    public String resolveSalesmanCode(String name) {
+        String salesman = name == null ? "" : name.trim();
+        List<String> codes = jdbcTemplate.queryForList(
+                "SELECT employee_code FROM base_employee WHERE employee_name = ? "
                         + "AND COALESCE(status,'NORMAL') = 'NORMAL' AND COALESCE(is_salesman,FALSE) = TRUE",
-                Integer.class, name.trim());
-        return n != null && n > 0;
+                String.class, salesman);
+        if (codes.size() != 1) {
+            throw new IllegalArgumentException(codes.isEmpty()
+                    ? "业务员「" + salesman + "」不存在或非在职业务员，须先在人员信息中维护"
+                    : "存在多个同名在职业务员「" + salesman + "」，请先按工号整理人员档案");
+        }
+        return codes.get(0);
     }
 
     /**

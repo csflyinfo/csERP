@@ -6,7 +6,7 @@ import org.springframework.context.annotation.Configuration;
 import java.util.List;
 
 /**
- * 三端菜单/页面代码化声明（PRD-28 §6.4.1、§7.1）。
+ * 四端菜单/页面代码化声明（PRD-28 §6.4.1、§7.1，PRD-38）。
  *
  * <p>新增模块在这里加 {@code .page(...)} 即可，{@code PermissionRegistry} 启动时同步入 sys_menu_meta，
  * 不需要写 Flyway。菜单编码（menu_code）同时是功能点编码前缀（func_code = menu_code + "." + 动作）。
@@ -31,7 +31,8 @@ public class MenuConfig {
                 wmsMenus(),
                 tmsMenus(),
                 wmsPdaMenus(),
-                driverMenus()
+                driverMenus(),
+                salesAppMenus()
         );
     }
 
@@ -92,7 +93,9 @@ public class MenuConfig {
                 .page("sales.return_inbound", "销售退货入库", "/sales/return-inbound")
                 .page("sales.invoice", "销售发票", "/sales/invoice")
                 .page("sales.flying", "飞单", "/sales/fly-order")
-                .page("sales.empty_adjust", "客户空退空出", "/sales/empty-adjust");
+                .page("sales.empty_adjust", "客户空退空出", "/sales/empty-adjust")
+                .page("sales.customer_apply", "客户审核", "/sales/customer-audit")
+                .page("sales.visit_plan", "拜访计划管理", "/sales/visit-plan");
     }
 
     private MenuNode inventoryMenus() {
@@ -135,6 +138,9 @@ public class MenuConfig {
                 .page("fin.payment_verify", "付款核销", "/finance/payment-verify")
                 .page("fin.customer_recon", "客户对账", "/finance/customer-statement")
                 .page("fin.supplier_recon", "供应商对账", "/finance/supplier-statement")
+                .page("fin.sales_handover", "业务员现金交账", "/finance/sales-handover")
+                .page("fin.sales_receipt", "销售收款到账确认", "/finance/sales-receipt-confirm")
+                .page("fin.sales_lock", "业务员应收结算锁巡检", "/finance/sales-lock")
                 .page("fin.init_ar", "客户应收期初", "/finance/init-ar")
                 .page("fin.init_adv", "客户期初预收", "/finance/init-adv")
                 .page("fin.init_ap", "供应商应付期初", "/finance/init-ap")
@@ -306,5 +312,20 @@ public class MenuConfig {
                 .page("driver.store_location", "门店定位", "/store-location")
                 .page("driver.notification", "消息中心", "/notification")
                 .page("driver.profile", "我的", "/profile");
+    }
+
+    private MenuNode salesAppMenus() {
+        return MenuNode.rootDir("sales_app", "管理通业务员", "Cellphone", "SALES_APP")
+                .page("sales_app.home", "工作台", "/home")
+                .page("sales_app.customer", "客户", "/customers")
+                .page("sales_app.order", "移动开单", "/orders")
+                .page("sales_app.performance", "业绩", "/performance")
+                .page("sales_app.profile", "我的", "/mine")
+                .page("sales_app.message", "消息中心", "/messages")
+                .page("sales_app.receipt", "收款", "/receipts")
+                .page("sales_app.handover", "现金交账", "/handovers")
+                .page("sales_app.return", "销售退货", "/returns")
+                .page("sales_app.visit", "拜访", "/visits")
+                .page("sales_app.customer_application", "拓店与档案申请", "/customer-applications");
     }
 }

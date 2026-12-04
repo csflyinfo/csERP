@@ -1,11 +1,11 @@
 # 权限盘点清单（自动生成，请勿手改）
 
 > 由 `PermInventoryDumper` 在 dev 启动时依据 RequestMapping 反射生成（PRD-28 §18.1）。
-> 生成时间：2026-09-22 09:19:02
+> 生成时间：2026-11-12 23:28:55
 
-- 端点总数：934
-- 已挂 @RequirePerm：755
-- 未纳管写端点（需在卡片5~7 补齐或加入豁免）：159
+- 端点总数：1020
+- 已挂 @RequirePerm：828
+- 未纳管写端点（需在卡片5~7 补齐或加入豁免）：172
 
 ## base
 
@@ -89,6 +89,7 @@
 | POST | `/base/master/expense-type/page` | BaseMasterController#expenseTypePage | base.fee_type.view | base.fee_type | view | 方法：base.fee_type.view |
 | POST | `/base/master/freeze` | BaseMasterController#freeze | — | — | — | ❌ |
 | POST | `/base/master/fund-account/page` | BaseMasterController#fundAccountPage | base.fund_account.view | base.fund_account | view | 方法：base.fund_account.view |
+| POST | `/base/master/fund-account/qr` | SalesAppFundAccountQrController#upload | base.fund_account.edit | base.fund_account | edit | 方法：base.fund_account.edit |
 | POST | `/base/master/import` | BaseMasterController#masterImport | — | — | — | ❌ |
 | POST | `/base/master/owner/page` | BaseMasterController#ownerPage | base.owner.view | base.owner | view | 方法：base.owner.view |
 | POST | `/base/master/price-group/customers` | BaseMasterController#priceGroupCustomers | base.price_group.view | base.price_group | view | 方法：base.price_group.view |
@@ -331,6 +332,16 @@
 | POST | `/finance/reconcile-record/page` | FinanceController#reconcileRecordPage | fin.receipt_writeoff.view | fin.receipt_writeoff | view | 方法：fin.receipt_writeoff.view |
 | POST | `/finance/reconcile/pay` | FinanceController#payReconcile | fin.payment_verify.writeoff | fin.payment_verify | writeoff | 方法：fin.payment_verify.writeoff |
 | POST | `/finance/reconcile/receive` | FinanceController#receiveReconcile | fin.receipt_verify.writeoff | fin.receipt_verify | writeoff | 方法：fin.receipt_verify.writeoff |
+| POST | `/finance/sales-app-receipt/detail` | FinanceController#salesAppReceiptDetail | fin.sales_receipt.view | fin.sales_receipt | view | 方法：fin.sales_receipt.view |
+| POST | `/finance/sales-app-receipt/page` | FinanceController#salesAppReceiptPage | fin.sales_receipt.view | fin.sales_receipt | view | 方法：fin.sales_receipt.view |
+| POST | `/finance/sales-handover/confirm` | SalesHandoverFinanceController#confirm | fin.sales_handover.audit | fin.sales_handover | audit | 方法：fin.sales_handover.audit |
+| POST | `/finance/sales-handover/detail` | SalesHandoverFinanceController#detail | fin.sales_handover.view | fin.sales_handover | view | 方法：fin.sales_handover.view |
+| POST | `/finance/sales-handover/page` | SalesHandoverFinanceController#page | fin.sales_handover.view | fin.sales_handover | view | 方法：fin.sales_handover.view |
+| POST | `/finance/sales-handover/receipt/cancel` | SalesHandoverFinanceController#cancelReceipt | fin.sales_receipt.cancel | fin.sales_receipt | cancel | 方法：fin.sales_receipt.cancel |
+| POST | `/finance/sales-handover/receipt/confirm` | SalesHandoverFinanceController#confirmReceipt | fin.sales_receipt.confirm | fin.sales_receipt | confirm | 方法：fin.sales_receipt.confirm |
+| POST | `/finance/sales-handover/reject` | SalesHandoverFinanceController#reject | fin.sales_handover.reject | fin.sales_handover | reject | 方法：fin.sales_handover.reject |
+| POST | `/finance/sales-lock/inspect` | ArSettlementInspectionController#inspect | fin.sales_lock.view | fin.sales_lock | view | 方法：fin.sales_lock.view |
+| POST | `/finance/sales-lock/unlock` | ArSettlementInspectionController#unlock | fin.sales_lock.unlock | fin.sales_lock | unlock | 方法：fin.sales_lock.unlock |
 | POST | `/finance/supplier-account/flow/page` | SupplierAccountController#flowPage | fin.supplier_account.view | fin.supplier_account | view | 方法：fin.supplier_account.view |
 | POST | `/finance/supplier-account/page` | SupplierAccountController#page | fin.supplier_account.view | fin.supplier_account | view | 方法：fin.supplier_account.view |
 | POST | `/finance/supplier-account/prepay-balance` | SupplierAccountController#prepayBalance | fin.payment.view | fin.payment | view | 方法：fin.payment.view |
@@ -532,6 +543,9 @@
 
 | HTTP | 路径 | Handler | 建议功能点编码 | 归属菜单 | 动作 | @RequirePerm |
 | --- | --- | --- | --- | --- | --- | --- |
+| POST | `/report/center/admin/ownership-exceptions/employees` | SalesOwnershipExceptionController#employees | report.admin.view | report.admin | view | 方法：report.admin.view |
+| POST | `/report/center/admin/ownership-exceptions/page` | SalesOwnershipExceptionController#page | report.admin.view | report.admin | view | 方法：report.admin.view |
+| POST | `/report/center/admin/ownership-exceptions/resolve` | SalesOwnershipExceptionController#resolve | report.admin.view | report.admin | view | 方法：report.admin.view |
 | POST | `/report/center/admin/rebuild-snapshot` | ReportCenterController#rebuildSnapshot | report.admin.view | report.admin | view | 方法：report.admin.view |
 | POST | `/report/center/admin/rebuild-stock-move` | ReportCenterController#rebuildStockMove | report.admin.view | report.admin | view | 方法：report.admin.view |
 | POST | `/report/center/admin/recompute-purchase` | ReportCenterController#recomputePurchase | report.admin.view | report.admin | view | 方法：report.admin.view |
@@ -562,6 +576,77 @@
 
 | HTTP | 路径 | Handler | 建议功能点编码 | 归属菜单 | 动作 | @RequirePerm |
 | --- | --- | --- | --- | --- | --- | --- |
+| POST | `/sales/admin/customer-apply/audit` | CustomerApplyAdminController#audit | sales.customer_apply.audit | sales.customer_apply | audit | 方法：sales.customer_apply.audit |
+| POST | `/sales/admin/customer-apply/detail` | CustomerApplyAdminController#detail | sales.customer_apply.view | sales.customer_apply | view | 方法：sales.customer_apply.view |
+| POST | `/sales/admin/customer-apply/page` | CustomerApplyAdminController#page | sales.customer_apply.view | sales.customer_apply | view | 方法：sales.customer_apply.view |
+| POST | `/sales/admin/customer-apply/reject` | CustomerApplyAdminController#reject | sales.customer_apply.reject | sales.customer_apply | reject | 方法：sales.customer_apply.reject |
+| POST | `/sales/admin/customer-change/approve` | CustomerChangeAdminController#approve | sales.customer_apply.audit | sales.customer_apply | audit | 方法：sales.customer_apply.audit |
+| POST | `/sales/admin/customer-change/detail` | CustomerChangeAdminController#detail | sales.customer_apply.view | sales.customer_apply | view | 方法：sales.customer_apply.view |
+| POST | `/sales/admin/customer-change/page` | CustomerChangeAdminController#page | sales.customer_apply.view | sales.customer_apply | view | 方法：sales.customer_apply.view |
+| POST | `/sales/admin/customer-change/reject` | CustomerChangeAdminController#reject | sales.customer_apply.reject | sales.customer_apply | reject | 方法：sales.customer_apply.reject |
+| POST | `/sales/admin/visit-plan/create` | SalesVisitPlanAdminController#create | sales.visit_plan.edit | sales.visit_plan | edit | 方法：sales.visit_plan.edit |
+| POST | `/sales/admin/visit-plan/detail` | SalesVisitPlanAdminController#detail | sales.visit_plan.view | sales.visit_plan | view | 方法：sales.visit_plan.view |
+| POST | `/sales/admin/visit-plan/page` | SalesVisitPlanAdminController#page | sales.visit_plan.view | sales.visit_plan | view | 方法：sales.visit_plan.view |
+| POST | `/sales/admin/visit-plan/remind` | SalesVisitPlanAdminController#remind | sales.visit_plan.edit | sales.visit_plan | edit | 方法：sales.visit_plan.edit |
+| POST | `/sales/app/ar/page` | SalesAppReceivableController#page | sales_app.receipt.view | sales_app.receipt | view | 方法：sales_app.receipt.view |
+| POST | `/sales/app/customer-apply/detail` | SalesAppCustomerApplyController#detail | sales_app.customer_application.view | sales_app.customer_application | view | 方法：sales_app.customer_application.view |
+| POST | `/sales/app/customer-apply/page` | SalesAppCustomerApplyController#page | sales_app.customer_application.view | sales_app.customer_application | view | 方法：sales_app.customer_application.view |
+| POST | `/sales/app/customer-apply/submit` | SalesAppCustomerApplyController#submit | sales_app.customer_application.add | sales_app.customer_application | add | 方法：sales_app.customer_application.add |
+| POST | `/sales/app/customer-change/cancel` | SalesAppCustomerChangeController#cancel | sales_app.customer_application.add | sales_app.customer_application | add | 方法：sales_app.customer_application.add |
+| POST | `/sales/app/customer-change/detail` | SalesAppCustomerChangeController#detail | sales_app.customer_application.view | sales_app.customer_application | view | 方法：sales_app.customer_application.view |
+| POST | `/sales/app/customer-change/page` | SalesAppCustomerChangeController#page | sales_app.customer_application.view | sales_app.customer_application | view | 方法：sales_app.customer_application.view |
+| POST | `/sales/app/customer-change/submit` | SalesAppCustomerChangeController#submit | sales_app.customer_application.add | sales_app.customer_application | add | 方法：sales_app.customer_application.add |
+| POST | `/sales/app/customer/detail` | SalesAppCustomerController#detail | sales_app.customer.view | sales_app.customer | view | 方法：sales_app.customer.view |
+| POST | `/sales/app/customer/filters` | SalesAppCustomerController#filters | sales_app.customer.view | sales_app.customer | view | 方法：sales_app.customer.view |
+| POST | `/sales/app/customer/page` | SalesAppCustomerController#page | sales_app.customer.view | sales_app.customer | view | 方法：sales_app.customer.view |
+| GET | `/sales/app/dashboard/today` | SalesAppDashboardController#today | sales_app.home.view | sales_app.home | view | 方法：sales_app.home.view |
+| POST | `/sales/app/goods/filters` | SalesAppGoodsController#filters | sales_app.order.view | sales_app.order | view | 方法：sales_app.order.view |
+| POST | `/sales/app/goods/page` | SalesAppGoodsController#page | sales_app.order.view | sales_app.order | view | 方法：sales_app.order.view |
+| POST | `/sales/app/goods/recent-prices` | SalesAppGoodsController#recentPrices | sales_app.order.view | sales_app.order | view | 方法：sales_app.order.view |
+| POST | `/sales/app/handover/candidates` | SalesHandoverController#candidates | sales_app.handover.view | sales_app.handover | view | 方法：sales_app.handover.view |
+| POST | `/sales/app/handover/create` | SalesHandoverController#create | sales_app.handover.add | sales_app.handover | add | 方法：sales_app.handover.add |
+| POST | `/sales/app/handover/detail` | SalesHandoverController#detail | sales_app.handover.view | sales_app.handover | view | 方法：sales_app.handover.view |
+| POST | `/sales/app/handover/page` | SalesHandoverController#page | sales_app.handover.view | sales_app.handover | view | 方法：sales_app.handover.view |
+| POST | `/sales/app/login` | SalesAppAuthController#login | — | — | — | ❌ |
+| POST | `/sales/app/message/detail` | SalesAppMessageController#detail | — | — | — | ❌ |
+| POST | `/sales/app/message/page` | SalesAppMessageController#page | — | — | — | ❌ |
+| POST | `/sales/app/message/push-settings` | SalesAppMessageController#pushSettings | — | — | — | ❌ |
+| POST | `/sales/app/message/push-settings/update` | SalesAppMessageController#updatePushSettings | — | — | — | ❌ |
+| POST | `/sales/app/message/push-token/disable` | SalesAppMessageController#disableToken | — | — | — | ❌ |
+| POST | `/sales/app/message/push-token/register` | SalesAppMessageController#registerToken | — | — | — | ❌ |
+| POST | `/sales/app/message/read` | SalesAppMessageController#read | — | — | — | ❌ |
+| POST | `/sales/app/message/read-all` | SalesAppMessageController#readAll | — | — | — | ❌ |
+| POST | `/sales/app/message/unread-count` | SalesAppMessageController#unreadCount | — | — | — | ❌ |
+| POST | `/sales/app/order/close` | SalesAppOrderController#close | sales_app.order.close | sales_app.order | close | 方法：sales_app.order.close |
+| POST | `/sales/app/order/create` | SalesAppOrderController#create | sales_app.order.add | sales_app.order | add | 方法：sales_app.order.add |
+| POST | `/sales/app/order/detail` | SalesAppOrderQueryController#detail | sales_app.order.view | sales_app.order | view | 方法：sales_app.order.view |
+| POST | `/sales/app/order/page` | SalesAppOrderQueryController#page | sales_app.order.view | sales_app.order | view | 方法：sales_app.order.view |
+| POST | `/sales/app/order/update` | SalesAppOrderController#update | sales_app.order.edit | sales_app.order | edit | 方法：sales_app.order.edit |
+| POST | `/sales/app/performance/summary` | SalesAppPerformanceController#summary | sales_app.performance.view | sales_app.performance | view | 方法：sales_app.performance.view |
+| POST | `/sales/app/profile/accounts` | SalesAppProfileController#accounts | sales_app.profile.view | sales_app.profile | view | 方法：sales_app.profile.view |
+| POST | `/sales/app/profile/change-password` | SalesAppProfileController#changePassword | — | — | — | ❌ |
+| POST | `/sales/app/profile/detail` | SalesAppProfileController#detail | sales_app.profile.view | sales_app.profile | view | 方法：sales_app.profile.view |
+| POST | `/sales/app/receipt/accounts` | SalesAppReceiptController#accounts | sales_app.receipt.view | sales_app.receipt | view | 方法：sales_app.receipt.view |
+| POST | `/sales/app/receipt/cancel` | SalesAppReceiptController#cancel | sales_app.receipt.add | sales_app.receipt | add | 方法：sales_app.receipt.add |
+| POST | `/sales/app/receipt/create` | SalesAppReceiptController#create | sales_app.receipt.add | sales_app.receipt | add | 方法：sales_app.receipt.add |
+| POST | `/sales/app/receipt/detail` | SalesAppReceiptController#detail | sales_app.receipt.view | sales_app.receipt | view | 方法：sales_app.receipt.view |
+| POST | `/sales/app/receipt/page` | SalesAppReceiptController#page | sales_app.receipt.view | sales_app.receipt | view | 方法：sales_app.receipt.view |
+| POST | `/sales/app/return/cancel` | SalesAppReturnController#cancel | sales_app.return.add | sales_app.return | add | 方法：sales_app.return.add |
+| POST | `/sales/app/return/create` | SalesAppReturnController#create | sales_app.return.add | sales_app.return | add | 方法：sales_app.return.add |
+| POST | `/sales/app/return/detail` | SalesAppReturnController#detail | sales_app.return.view | sales_app.return | view | 方法：sales_app.return.view |
+| POST | `/sales/app/return/goods/filters` | SalesAppReturnController#goodsFilters | sales_app.return.view | sales_app.return | view | 方法：sales_app.return.view |
+| POST | `/sales/app/return/goods/page` | SalesAppReturnController#goodsPage | sales_app.return.view | sales_app.return | view | 方法：sales_app.return.view |
+| POST | `/sales/app/return/outbound/detail` | SalesAppReturnController#outboundDetail | sales_app.return.view | sales_app.return | view | 方法：sales_app.return.view |
+| POST | `/sales/app/return/outbound/page` | SalesAppReturnController#outboundPage | sales_app.return.view | sales_app.return | view | 方法：sales_app.return.view |
+| POST | `/sales/app/return/page` | SalesAppReturnController#page | sales_app.return.view | sales_app.return | view | 方法：sales_app.return.view |
+| POST | `/sales/app/upload/image` | SalesAppUploadController#uploadImage | — | — | — | ❌ |
+| POST | `/sales/app/visit-plan/list` | SalesVisitPlanController#list | sales_app.visit.view | sales_app.visit | view | 方法：sales_app.visit.view |
+| POST | `/sales/app/visit-plan/quick-add` | SalesVisitPlanController#quickAdd | sales_app.visit.edit | sales_app.visit | edit | 方法：sales_app.visit.edit |
+| POST | `/sales/app/visit-plan/save` | SalesVisitPlanController#save | sales_app.visit.edit | sales_app.visit | edit | 方法：sales_app.visit.edit |
+| POST | `/sales/app/visit/checkin` | SalesVisitRecordController#checkin | sales_app.visit.edit | sales_app.visit | edit | 方法：sales_app.visit.edit |
+| POST | `/sales/app/visit/checkout` | SalesVisitRecordController#checkout | sales_app.visit.edit | sales_app.visit | edit | 方法：sales_app.visit.edit |
+| POST | `/sales/app/visit/detail` | SalesVisitRecordController#detail | sales_app.visit.view | sales_app.visit | view | 方法：sales_app.visit.view |
+| POST | `/sales/app/visit/records` | SalesVisitRecordController#records | sales_app.visit.view | sales_app.visit | view | 方法：sales_app.visit.view |
 | POST | `/sales/fly-order/audit` | FlyOrderController#audit | sales.flying.audit | sales.flying | audit | 方法：sales.flying.audit |
 | POST | `/sales/fly-order/batch-audit` | FlyOrderController#batchAudit | sales.flying.audit | sales.flying | audit | 方法：sales.flying.audit |
 | POST | `/sales/fly-order/batch-delete` | FlyOrderController#batchDelete | sales.flying.delete | sales.flying | delete | 方法：sales.flying.delete |
@@ -873,6 +958,7 @@
 | POST | `/wms/app/exception/handle` | WmsAppController#exceptionHandle | wms_pda.exception.handle | wms_pda.exception | handle | 方法：wms_pda.exception.handle |
 | POST | `/wms/app/exception/list` | WmsAppController#exceptionList | wms_pda.exception.view | wms_pda.exception | view | 方法：wms_pda.exception.view |
 | POST | `/wms/app/exception/report` | WmsAppController#exceptionReport | wms_pda.exception.report | wms_pda.exception | report | 方法：wms_pda.exception.report |
+| POST | `/wms/app/goods/resolve` | WmsAppController#resolveGoods | — | — | — | ❌ |
 | POST | `/wms/app/inbound/create` | WmsAppController#inboundCreate | wms_pda.other_inbound.add | wms_pda.other_inbound | add | 方法：wms_pda.other_inbound.add |
 | POST | `/wms/app/inbound/detail` | WmsAppController#inboundDetail | wms_pda.receive.view | wms_pda.receive | view | 方法：wms_pda.receive.view |
 | POST | `/wms/app/inbound/finish-receive` | WmsAppController#inboundFinish | wms_pda.receive.confirm | wms_pda.receive | confirm | 方法：wms_pda.receive.confirm |

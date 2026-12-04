@@ -16,9 +16,8 @@ import java.util.Map;
  *
  * <p>销售指标取头粒度 DWS rpt_dws_sales_bill_d；新客户数=该客户全历史首张签单日落在本期
  * 且签单业务员为本行（NOT EXISTS 更早签单，跨业务员不重复计）；本期回款实时聚合
- * fin_reconcile_record，业务员归属优先取被核销应收(fin_ar.salesman)，兜底客户档案负责人；
- * 期末应收/逾期取 fin_ar 按业务员汇总（业务员归属同样兜底客户档案负责人）；
- * 部门/上级业务员由 base_employee 补。
+ * fin_reconcile_record，与期末应收/逾期统一沿 v_rpt_ar_owner 的来源快照按人员编号归属；
+ * 部门/上级业务员由 base_employee 按编号补，姓名只用于展示。
  *
  * <p>回款率=本期回款÷本期签收金额；钻取：业务员行 → #14。
  */
@@ -64,13 +63,15 @@ public class SalesmanSummaryDefinition implements ReportDefinition {
     public Plan build(ReportQueryRequest req) {
         Plan plan = new Plan();
         var scope = dataScope.target()
-                .warehouse("d.warehouse").customer("d.customer_name").salesman("d.salesman")
+                .warehouse("d.warehouse").customer("d.customer_name").salesman("d.salesman", "d.salesman_code")
                 .build();
         if (scope.isDenyAll()) return plan.denyAll();
 
-        // 内层：头 DWS 按业务员聚合，派生表依次为 新客户数 / 本期回款 / 期末应收
+        // 内层：头 DWS 按业务员编号聚合，派生表依次为 新客户数 / 本期回款 / 期末应收。
+        // 回款与应收统一沿 v_rpt_ar_owner 的历史来源快照，不用客户当前归属兜底。
         StringBuilder inner = new StringBuilder("""
-                SELECT d.salesman AS salesman,
+                SELECT d.salesman_code AS salesman_code,
+                       MAX(d.salesman) AS salesman,
                        SUM(CASE WHEN d.bill_type = 'SIGN' THEN 1 ELSE 0 END) AS receipt_count,
                        COUNT(DISTINCT CASE WHEN d.bill_type = 'SIGN'
                                            THEN d.customer_code END) AS customer_count,
@@ -87,13 +88,13 @@ public class SalesmanSummaryDefinition implements ReportDefinition {
                        COALESCE(MAX(ar.overdue_amount),0) AS overdue_amount
                 FROM rpt_dws_sales_bill_d d
                 LEFT JOIN (
-                    SELECT fs.salesman AS salesman, COUNT(*) AS new_customer_count
+                    SELECT fs.salesman_code AS salesman_code, COUNT(*) AS new_customer_count
                     FROM (
-                        SELECT d2.salesman AS salesman, d2.customer_code AS customer_code,
+                        SELECT d2.salesman_code AS salesman_code, d2.customer_code AS customer_code,
                                MIN(d2.bill_date) AS first_date
                         FROM rpt_dws_sales_bill_d d2
                         WHERE d2.bill_type = 'SIGN'
-                        GROUP BY d2.salesman, d2.customer_code
+                        GROUP BY d2.salesman_code, d2.customer_code
                     ) fs
                     WHERE fs.first_date BETWEEN ? AND ?
                       AND NOT EXISTS (
@@ -101,32 +102,28 @@ public class SalesmanSummaryDefinition implements ReportDefinition {
                           WHERE x.bill_type = 'SIGN'
                             AND x.customer_code = fs.customer_code
                             AND x.bill_date < fs.first_date)
-                    GROUP BY fs.salesman
-                ) nc ON nc.salesman = d.salesman
+                    GROUP BY fs.salesman_code
+                ) nc ON nc.salesman_code = d.salesman_code
                 LEFT JOIN (
-                    SELECT COALESCE(fa.salesman, cs.salesman) AS salesman,
+                    SELECT ao.salesman_code AS salesman_code,
                            SUM(rr.reconcile_amount) AS received_amount
                     FROM fin_reconcile_record rr
-                    LEFT JOIN fin_ar fa ON fa.ar_no = rr.ar_no
-                    LEFT JOIN base_customer cs ON cs.customer_code = rr.counterparty_code
+                    JOIN v_rpt_ar_owner ao ON ao.ar_no = rr.ar_no
                     WHERE rr.counterparty_type = 'CUSTOMER'
                       AND rr.receipt_date BETWEEN ? AND ?
-                      AND COALESCE(fa.salesman, cs.salesman) IS NOT NULL
-                    GROUP BY COALESCE(fa.salesman, cs.salesman)
-                ) pay ON pay.salesman = d.salesman
+                      AND COALESCE(ao.salesman_code, '') <> ''
+                    GROUP BY ao.salesman_code
+                ) pay ON pay.salesman_code = d.salesman_code
                 LEFT JOIN (
-                    -- 签收生成应收时 fin_ar.salesman 历史落 NULL（SalesReceiptController 硬编码），
-                    -- 与回款派生表对称：业务员归属优先应收单行，兜底客户档案负责人，否则该客户
-                    -- 应收永远挂不到业务员，#13 应收余额整列为 0。
-                    SELECT COALESCE(a.salesman, cs.salesman) AS salesman,
+                    SELECT ao.salesman_code AS salesman_code,
                            SUM(a.unreceived_amount) AS ar_balance,
                            SUM(CASE WHEN a.due_date < CURRENT_DATE AND a.unreceived_amount > 0
                                     THEN a.unreceived_amount ELSE 0 END) AS overdue_amount
                     FROM fin_ar a
-                    LEFT JOIN base_customer cs ON cs.customer_name = a.customer
-                    WHERE COALESCE(a.salesman, cs.salesman) IS NOT NULL
-                    GROUP BY COALESCE(a.salesman, cs.salesman)
-                ) ar ON ar.salesman = d.salesman
+                    JOIN v_rpt_ar_owner ao ON ao.ar_no = a.ar_no
+                    WHERE COALESCE(ao.salesman_code, '') <> ''
+                    GROUP BY ao.salesman_code
+                ) ar ON ar.salesman_code = d.salesman_code
                 WHERE 1=1
                 """);
         plan.args.add(req.range().startDate());
@@ -140,7 +137,7 @@ public class SalesmanSummaryDefinition implements ReportDefinition {
         appendFilters(req, inner, plan.args);
         scope.appendTo(inner, plan.args);
         inner.append("""
-                 GROUP BY d.salesman, nc.new_customer_count, pay.received_amount,
+                 GROUP BY d.salesman_code, nc.new_customer_count, pay.received_amount,
                           ar.ar_balance, ar.overdue_amount
                 """);
 
@@ -169,7 +166,7 @@ public class SalesmanSummaryDefinition implements ReportDefinition {
                        t.overdue_amount AS overdue_amount
                 FROM (""";
         plan.fromWhere.append(inner)
-                .append(") t LEFT JOIN base_employee e ON e.employee_name = t.salesman");
+                .append(") t LEFT JOIN base_employee e ON e.employee_code = t.salesman_code");
 
         String department = req.text("department");
         if (department != null) {

@@ -46,6 +46,8 @@ export const fallbackMenus = {
     { code: 'salesInvoice', name: '销售发票' },
     { code: 'flyOrder', name: '飞单' },
     { code: 'emptyAdjust', name: '客户空退空出' },
+    { code: 'sales.customer_apply', name: '客户审核' },
+    { code: 'sales.visit_plan', name: '拜访计划管理' },
   ],
   库存管理: [
     { code: 'stockBalance', name: '库存查询' },
@@ -81,6 +83,9 @@ export const fallbackMenus = {
     { code: 'supplierStatement', name: '供应商对账' },
     // PRD-33 业务日结（code 用后端菜单码，AppShell.navigate 经 MENU_PATH 定位）
     { code: 'finance.day_close', name: '日结管理' },
+    { code: 'fin.sales_handover', name: '业务员现金交账' },
+    { code: 'fin.sales_receipt', name: '销售收款到账确认' },
+    { code: 'fin.sales_lock', name: '业务员应收结算锁巡检' },
   ],
   总账管理: [
     { code: 'glAccount', name: '会计科目' },

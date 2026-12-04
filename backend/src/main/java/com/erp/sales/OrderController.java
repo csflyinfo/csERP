@@ -28,9 +28,11 @@ public class OrderController {
     private final com.erp.system.OperationLogService opLog;
     private final com.erp.common.security.datascope.DataScopeService dataScope;
     private final com.erp.common.security.FieldMasker fieldMasker;
-    private final com.erp.common.security.approval.ApprovalService approvalService;
     private final BizDayCloseGuard dayCloseGuard;
     private final com.erp.base.GoodsImportSupport goodsImportSupport;
+    private final SalesOrderCreateService salesOrderCreateService;
+    private final SalesOrderUpdateService salesOrderUpdateService;
+    private final com.erp.sales.app.SalesAppNotificationService salesAppNotifications;
 
     public OrderController(JdbcTemplate jdbcTemplate,
                            com.erp.common.util.BillNoGenerator billNoGen,
@@ -39,9 +41,11 @@ public class OrderController {
                            com.erp.system.OperationLogService opLog,
                            com.erp.common.security.datascope.DataScopeService dataScope,
                            com.erp.common.security.FieldMasker fieldMasker,
-                           com.erp.common.security.approval.ApprovalService approvalService,
                            BizDayCloseGuard dayCloseGuard,
-                           com.erp.base.GoodsImportSupport goodsImportSupport) {
+                           com.erp.base.GoodsImportSupport goodsImportSupport,
+                           SalesOrderCreateService salesOrderCreateService,
+                           SalesOrderUpdateService salesOrderUpdateService,
+                           com.erp.sales.app.SalesAppNotificationService salesAppNotifications) {
         this.jdbcTemplate = jdbcTemplate;
         this.billNoGen = billNoGen;
         this.inventoryCostService = inventoryCostService;
@@ -49,9 +53,11 @@ public class OrderController {
         this.opLog = opLog;
         this.dataScope = dataScope;
         this.fieldMasker = fieldMasker;
-        this.approvalService = approvalService;
         this.dayCloseGuard = dayCloseGuard;
         this.goodsImportSupport = goodsImportSupport;
+        this.salesOrderCreateService = salesOrderCreateService;
+        this.salesOrderUpdateService = salesOrderUpdateService;
+        this.salesAppNotifications = salesAppNotifications;
     }
 
     /** 商品类型采销准入：订单保存（创建/编辑）时统一拦截，首个违规商品抛中文异常。 */
@@ -73,7 +79,7 @@ public class OrderController {
     /** 销售订单列表/详情共用数据范围目标：仓库/客户/业务员/建档人 + 商品分类/品牌按明细行。 */
     private com.erp.common.security.datascope.DataScopeService.ScopeTarget salesOrderScopeTarget() {
         return dataScope.target()
-                .warehouse("so.warehouse").customer("so.customer").salesman("so.salesman")
+                .warehouse("so.warehouse").customer("so.customer").salesman("so.salesman", "so.salesman_code")
                 .creator("so.creator_name")
                 .goodsLines("so.order_id", "sales_order_detail", "order_id");
     }
@@ -90,70 +96,8 @@ public class OrderController {
     @PostMapping("/sales/order/create")
     @Transactional
     public ApiResponse<Map<String, Object>> createSales(@RequestBody Map<String, Object> req) {
-        String orderId = "SO" + UUID.randomUUID().toString().replace("-", "").substring(0, 10).toUpperCase();
-        String orderNo = billNoGen.nextNo(
-                com.erp.common.util.BillNoGenerator.BillType.SALES_ORDER, "sales_order", "order_no");
-        String customerCode = str(req.get("customerCode"));
-        String customerName = str(req.get("customerName"));
-        String salesman = str(req.get("salesman"));
-        String warehouse = str(req.get("warehouseId"));
-        String priceGroup = str(req.get("priceGroupCode"));
-        LocalDate billDate = parseDate(req.get("billDate"));
-        LocalDate expectedDelivery = parseDate(req.get("expectedDeliveryDate"));
-        String remark = str(req.get("remark"));
-        @SuppressWarnings("unchecked")
-        List<Map<String, Object>> details = req.get("details") instanceof List<?> l
-                ? (List<Map<String, Object>>) l : new ArrayList<>();
-        BigDecimal totalAmount = BigDecimal.ZERO;
-        for (Map<String, Object> d : details) {
-            totalAmount = totalAmount.add(toBd(d.get("amount")));
-        }
-        // 采销准入：设备辅材/包装物/兑换物不可销售（在任何 INSERT 之前拦）
-        assertGoodsAllowed(details, com.erp.base.GoodsImportSupport.Scene.SALE);
-        // 库存校验：在任何 INSERT 之前做，不足则直接返回，事务内尚无写入
-        String shortage = checkStockOfPayload(warehouse, details);
-        if (shortage != null) return ApiResponse.fail("400", shortage);
-        // 低价销售红线：明细单价低于商品最低售价时，需有「低价销售授权」的人当场授权（PRD-28 卡片6）
-        requireLowPriceApproval(details, orderNo, req);
-        jdbcTemplate.update("""
-                INSERT INTO sales_order (order_id, order_no, customer, customer_code, salesman, warehouse,
-                    bill_date, expected_delivery_date, price_group_code, amount, unpaid_amount, status, creator_name, remark, stock_check)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?)
-                """,
-                orderId, orderNo, customerName, customerCode, salesman, warehouse,
-                billDate, expectedDelivery, priceGroup, totalAmount, totalAmount, currentCreator(), remark,
-                warehouse.isBlank() ? null : "通过");
-        for (Map<String, Object> d : details) {
-            String detailId = "SOD" + UUID.randomUUID().toString().replace("-", "").substring(0, 12).toUpperCase();
-            jdbcTemplate.update("""
-                    INSERT INTO sales_order_detail (detail_id, order_id, goods_code, goods_name, unit_name,
-                        unit_level, convert_qty, qty, base_qty, price, amount, tax_rate, line_type, sales_attribute, remark)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    detailId, orderId,
-                    str(d.get("goodsCode")), str(d.get("goodsName")), str(d.get("unitId")),
-                    toInt(d.get("unitLevel"), 1), toBd(d.get("convertQty")),
-                    toBd(d.get("qty")), toBd(d.get("baseQty")),
-                    toBd(d.get("price")), toBd(d.get("amount")),
-                    str(d.get("taxRate")),
-                    str(d.get("salesAttribute"), "正常"),
-                    str(d.get("salesAttribute"), "正常"),
-                    str(d.get("remark")));
-        }
-        // 生成即占用：逐商品把订单数量锁进 inv_stock_balance.locked_qty
-        // （审核不再重复锁定，出库审核时释放并扣实物，关闭/删除时释放）
-        Map<String, BigDecimal> locked = lockOrderNeed(warehouse, needOfPayload(details));
-        opLog.log(com.erp.system.OperationModule.SALES_ORDER, com.erp.system.OperationAction.CREATE,
-                com.erp.system.KeyFields.BIZ_SALES_ORDER, orderId, orderNo,
-                "创建销售订单，金额 " + plain(totalAmount)
-                        + (locked.isEmpty() ? "（未指定仓库，未占用库存）" : "，锁定 " + locked.size() + " 个商品库存，仓库：" + warehouse));
-        Map<String, Object> out = new HashMap<>();
-        out.put("orderId", orderId);
-        out.put("orderNo", orderNo);
-        out.put("amount", totalAmount);
-        out.put("effect", warehouse.isBlank() ? "已保存（未指定仓库，未占用库存）" : "已保存并占用库存");
-        out.put("success", true);
-        return ApiResponse.ok(out);
+        SalesOrderCreateService.CreateResult result = salesOrderCreateService.create(req);
+        return result.success() ? ApiResponse.ok(result.toMap()) : ApiResponse.fail("400", result.error());
     }
 
     @RequirePerm(value = "sales.order.view", name = "查看")
@@ -171,7 +115,7 @@ public class OrderController {
         List<Object> selectArgs = new ArrayList<>();
         StringBuilder q = new StringBuilder("""
                 SELECT so.order_id, so.order_no, so.customer, so.customer_code,
-                       so.salesman, so.warehouse, so.bill_date, so.expected_delivery_date,
+                       so.salesman, so.salesman_code, so.delivery_type, so.warehouse, so.bill_date, so.expected_delivery_date,
                        so.price_group_code, so.amount, so.paid_amount, so.unpaid_amount,
                        so.outbound_status, so.outbound_amount,
                        so.credit_check, so.stock_check,
@@ -261,95 +205,18 @@ public class OrderController {
         return ApiResponse.ok(head);
     }
 
-    /** 销售订单编辑（仅 PENDING 允许），全量替换明细。 */
+    /**
+     * 销售订单编辑（仅 PENDING 允许），全量替换明细。
+     * <p>状态机、库存口径（可用 + 本单已占用）、低价授权、日结守卫与操作日志统一在
+     * {@link SalesOrderUpdateService}（PC 与 APP 同一套规则），这里只做委托与应答包装。
+     */
     @RequirePerm(value = "sales.order.edit", name = "修改")
     @PostMapping("/sales/order/update")
     @Transactional
     public ApiResponse<Map<String, Object>> updateSales(@RequestBody Map<String, Object> req) {
-        String orderId = str(req.get("orderId"));
-        if (orderId.isBlank()) return ApiResponse.fail("400", "缺少 orderId");
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList(
-                "SELECT status, warehouse FROM sales_order WHERE order_id = ?", orderId);
-        if (rows.isEmpty()) return ApiResponse.fail("404", "订单不存在");
-        String status = str(pickCS(rows.get(0), "status"));
-        if (!"PENDING".equals(status)) return ApiResponse.fail("400", "仅待审核销售订单允许编辑");
-        String oldWarehouse = str(pickCS(rows.get(0), "warehouse"));
-        // 改前留痕：主表 + 明细行（在做任何 UPDATE/DELETE 之前取数）
-        Map<String, Object> beforeMain = orderHeadForLog("sales_order", orderId);
-        List<Map<String, Object>> beforeLines = orderLinesForLog("sales_order_detail", orderId);
-
-        @SuppressWarnings("unchecked")
-        List<Map<String, Object>> details = req.get("details") instanceof List<?> l
-                ? (List<Map<String, Object>>) l : new ArrayList<>();
-        BigDecimal totalAmount = BigDecimal.ZERO;
-        for (Map<String, Object> d : details) totalAmount = totalAmount.add(toBd(d.get("amount")));
-
-        // 采销准入：改单后明细同样必须满足可销售约束
-        assertGoodsAllowed(details, com.erp.base.GoodsImportSupport.Scene.SALE);
-
-        // 库存校验：订单在创建时已占用库存，可用库存里已经扣掉了自己，
-        // 所以判断口径是「新数量 ≤ 可用 + 本单已占用」，而不是「新数量 ≤ 可用」。
-        // 换仓库时旧仓库的占用与新仓库无关，本单已占用按 0 算（旧仓库的锁在下面整体释放）。
-        String newWarehouse = str(req.get("warehouseId"));
-        Map<String, BigDecimal> oldNeed = needOfOrder(orderId);
-        Map<String, BigDecimal> newNeed = needOfPayload(details);
-        String shortage = checkStockAllowingOwnLock(newWarehouse, newNeed,
-                newWarehouse.equals(oldWarehouse) ? oldNeed : Map.of(), goodsNamesOfPayload(details));
-        if (shortage != null) return ApiResponse.fail("400", shortage);
-        // 低价销售红线：改单后的明细单价低于最低售价同样需要授权（PRD-28 卡片6）
-        requireLowPriceApproval(details, str(pickCS(beforeMain, "order_no")), req);
-
-        // 先整体释放旧占用，再整体锁定新数量。
-        // 校验公式保证释放后一定锁得回来（含历史未锁订单：那时 min(旧量, 已锁) 本来就小）。
-        releaseLocks(oldWarehouse, oldNeed);
-        lockOrderNeed(newWarehouse, newNeed);
-
-        jdbcTemplate.update("""
-                UPDATE sales_order SET customer = ?, customer_code = ?, salesman = ?, warehouse = ?,
-                    bill_date = ?, expected_delivery_date = ?, price_group_code = ?,
-                    amount = ?, unpaid_amount = ?, remark = ?, stock_check = ?
-                WHERE order_id = ?
-                """,
-                str(req.get("customerName")), str(req.get("customerCode")),
-                str(req.get("salesman")), str(req.get("warehouseId")),
-                parseDate(req.get("billDate")), parseDate(req.get("expectedDeliveryDate")),
-                str(req.get("priceGroupCode")), totalAmount, totalAmount, str(req.get("remark")),
-                newWarehouse.isBlank() ? null : "通过",
-                orderId);
-
-        jdbcTemplate.update("DELETE FROM sales_order_detail WHERE order_id = ?", orderId);
-        for (Map<String, Object> d : details) {
-            String detailId = "SOD" + UUID.randomUUID().toString().replace("-", "").substring(0, 12).toUpperCase();
-            jdbcTemplate.update("""
-                    INSERT INTO sales_order_detail (detail_id, order_id, goods_code, goods_name, unit_name,
-                        unit_level, convert_qty, qty, base_qty, price, amount, tax_rate, line_type, sales_attribute, remark)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    detailId, orderId,
-                    str(d.get("goodsCode")), str(d.get("goodsName")), str(d.get("unitId")),
-                    toInt(d.get("unitLevel"), 1), toBd(d.get("convertQty")),
-                    toBd(d.get("qty")), toBd(d.get("baseQty")),
-                    toBd(d.get("price")), toBd(d.get("amount")),
-                    str(d.get("taxRate")),
-                    str(d.get("salesAttribute"), "正常"),
-                    str(d.get("salesAttribute"), "正常"),
-                    str(d.get("remark")));
-        }
-        // 改后留痕：UPDATE 与明细 DELETE+INSERT 已在本事务内执行，同一连接重查即「落库后的真实状态」。
-        // 改前改后走同一组查询（同 pickCS 格式、同字段集），避免手工拼 payload 造成的字段缺失/格式漂移
-        // （例如 amount 一个走 DB 的 "0.00"、一个走内存 BigDecimal 的 "0"，被误判成修改）。
-        String logOrderNo = str(beforeMain.get("order_no"));
-        Map<String, Object> afterMain = orderHeadForLog("sales_order", orderId);
-        List<Map<String, Object>> afterLines = orderLinesForLog("sales_order_detail", orderId);
-        opLog.logUpdate(com.erp.system.OperationModule.SALES_ORDER, com.erp.system.KeyFields.BIZ_SALES_ORDER,
-                orderId, logOrderNo, beforeMain, afterMain, beforeLines, afterLines);
-
-        Map<String, Object> out = new HashMap<>();
-        out.put("orderId", orderId);
-        out.put("amount", totalAmount);
-        out.put("effect", newWarehouse.isBlank() ? "已保存（未指定仓库，未占用库存）" : "已保存并按新数量占用库存");
-        out.put("success", true);
-        return ApiResponse.ok(out);
+        SalesOrderUpdateService.UpdateResult result = salesOrderUpdateService.update(
+                SalesOrderUpdateService.UpdateCommand.pc(req), null);
+        return result.success() ? ApiResponse.ok(result.toMap()) : ApiResponse.fail(result.errorCode(), result.error());
     }
 
     /**
@@ -387,15 +254,17 @@ public class OrderController {
 
         // 业务日结（PRD-33）：审核即生效，生效日为当天，落库前先过封单守卫
         dayCloseGuard.assertWritable(LocalDate.now(), "销售订单", orderNo);
-        jdbcTemplate.update("""
+        int audited = jdbcTemplate.update("""
                 UPDATE sales_order
                 SET status = 'APPROVED', audit_time = CURRENT_TIMESTAMP, audit_user = ?,
                     outbound_status = '待出库', stock_check = '通过', bill_date = CURRENT_DATE
-                WHERE order_id = ?
+                WHERE order_id = ? AND status = 'PENDING'
                 """, "系统管理员", realOrderId);
+        if (audited != 1) return ApiResponse.fail("400", "订单状态已变化，请刷新后重试");
         opLog.logUpdate(com.erp.system.OperationModule.SALES_ORDER, com.erp.system.OperationAction.AUDIT,
                 com.erp.system.KeyFields.BIZ_SALES_ORDER, realOrderId, orderNo,
                 Map.of("status", "待审核"), Map.of("status", "已审核"), null, null);
+        notifyOrderApproved(realOrderId, orderNo);
         Map<String, Object> out = new HashMap<>();
         out.put("orderId", realOrderId);
         out.put("orderNo", orderNo);
@@ -499,38 +368,19 @@ public class OrderController {
         return ApiResponse.ok(out);
     }
 
-    /** 销售订单关闭：APPROVED/PENDING → CLOSED，释放尚未出库部分的锁定库存。 */
+    /**
+     * 销售订单关闭：APPROVED/PENDING → CLOSED，释放尚未出库部分的锁定库存。
+     * <p>统一在 {@link SalesOrderUpdateService}；较原逻辑补强：已有出库单/发货单的订单
+     * 不允许关闭（履约已启动，不能靠关单悬空出库单），PC 与 APP 同口径。
+     */
     @RequirePerm(value = "sales.order.close", name = "关闭")
     @PostMapping("/sales/order/close")
     @Transactional
     public ApiResponse<Map<String, Object>> closeSales(@RequestBody Map<String, Object> req) {
         String orderId = str(req.get("orderId"));
         if (orderId.isBlank()) orderId = str(req.get("bizId"));
-        if (orderId.isBlank()) return ApiResponse.fail("400", "缺少 orderId");
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList(
-                "SELECT order_id, order_no, warehouse, status FROM sales_order WHERE order_id = ? OR order_no = ?",
-                orderId, orderId);
-        if (rows.isEmpty()) return ApiResponse.fail("404", "订单不存在");
-        String status = str(pickCS(rows.get(0), "status"));
-        if (!"PENDING".equals(status) && !"APPROVED".equals(status)) {
-            return ApiResponse.fail("400", "订单状态不允许关闭");
-        }
-        String realOrderId = str(pickCS(rows.get(0), "order_id"));
-        String orderNo = str(pickCS(rows.get(0), "order_no"));
-        String warehouse = str(pickCS(rows.get(0), "warehouse"));
-        // 业务日结（PRD-33）：仅终止已生效（已审核）订单时按单据日期判封单；待审核订单终止不拦截
-        if ("APPROVED".equals(status)) {
-            dayCloseGuard.assertBillWritable("sales_order", "bill_date", "order_id", realOrderId, "销售订单");
-        }
-        // PENDING 与 APPROVED 都占着库存（创建即占用），关闭时释放尚未出库的部分
-        releaseLocks(warehouse, remainingLockOf(realOrderId, orderNo));
-        jdbcTemplate.update(
-                "UPDATE sales_order SET status = 'CLOSED', stock_check = NULL WHERE order_id = ?", realOrderId);
-        opLog.logUpdate(com.erp.system.OperationModule.SALES_ORDER, com.erp.system.OperationAction.CLOSE,
-                com.erp.system.KeyFields.BIZ_SALES_ORDER, realOrderId, orderNo,
-                Map.of("status", salesStatusText(status)), Map.of("status", "已关闭"), null, null);
-        return ApiResponse.ok(Map.of("orderId", realOrderId, "orderNo", orderNo,
-                "status", "CLOSED", "effect", "订单已关闭，未出库部分的库存占用已释放", "success", true));
+        SalesOrderUpdateService.CloseResult result = salesOrderUpdateService.close(orderId, null);
+        return result.success() ? ApiResponse.ok(result.toMap()) : ApiResponse.fail(result.errorCode(), result.error());
     }
 
     /** 销售订单删除：仅 PENDING 可删；删除前释放本单占用的库存。 */
@@ -577,15 +427,17 @@ public class OrderController {
         // 业务日结（PRD-33）：创建即审核，审核生效日为当天，落库前过封单守卫
         dayCloseGuard.assertWritable(LocalDate.now(), "销售订单", String.valueOf(data.get("orderNo")));
         // 内联审核，避免 Spring 代理自调用绕过事务；审核日覆盖单据日期
-        jdbcTemplate.update("""
+        int audited = jdbcTemplate.update("""
                 UPDATE sales_order
                 SET status = 'APPROVED', audit_time = CURRENT_TIMESTAMP, audit_user = ?,
                     outbound_status = '待出库', stock_check = '通过', bill_date = CURRENT_DATE
-                WHERE order_id = ?
+                WHERE order_id = ? AND status = 'PENDING'
                 """, "系统管理员（快速开单）", orderId);
+        if (audited != 1) return ApiResponse.fail("400", "订单状态已变化，请刷新后重试");
         opLog.logUpdate(com.erp.system.OperationModule.SALES_ORDER, com.erp.system.OperationAction.AUDIT,
                 com.erp.system.KeyFields.BIZ_SALES_ORDER, orderId, String.valueOf(data.get("orderNo")),
                 Map.of("status", "待审核"), Map.of("status", "已审核"), null, null);
+        notifyOrderApproved(orderId, String.valueOf(data.get("orderNo")));
         Map<String, Object> out = new HashMap<>();
         out.put("orderNo", data.get("orderNo"));
         out.put("orderId", orderId);
@@ -595,35 +447,22 @@ public class OrderController {
         return ApiResponse.ok(out);
     }
 
-    // ============ 销售订单 · 审批红线（PRD-28 卡片6）============
-
-    /**
-     * 低价销售红线：逐明细比对商品最低售价 {@code base_goods.min_sale_price}，
-     * 任一明细单价低于最低售价（最低售价为空或 ≤0 表示不限制），即需拥有
-     * 「低价销售授权」的人当场授权，否则抛 NeedApprovalException 由前端弹授权框重放。
-     */
-    private void requireLowPriceApproval(List<Map<String, Object>> details, String orderNo, Map<String, Object> req) {
-        List<String> breaches = new ArrayList<>();
-        for (Map<String, Object> d : details) {
-            String goodsCode = str(d.get("goodsCode")).trim();
-            if (goodsCode.isEmpty()) continue;
-            List<Map<String, Object>> g = jdbcTemplate.queryForList(
-                    "SELECT min_sale_price FROM base_goods WHERE goods_code = ?", goodsCode);
-            if (g.isEmpty()) continue;
-            BigDecimal minPrice = toBd(pickCS(g.get(0), "min_sale_price"));
-            BigDecimal price = toBd(d.get("price"));
-            if (minPrice.compareTo(BigDecimal.ZERO) > 0 && price.compareTo(minPrice) < 0) {
-                String name = str(d.get("goodsName"));
-                breaches.add((name.isBlank() ? goodsCode : name)
-                        + " 单价 " + plain(price) + " 低于最低售价 " + plain(minPrice));
-            }
-        }
-        if (breaches.isEmpty()) return;
-        approvalService.requireApproval(
-                com.erp.common.security.approval.ApprovalType.LOW_PRICE,
-                "sales.order", orderNo, String.join("；", breaches),
-                str(req.get("approverAccount")), str(req.get("approverPassword")));
+    /** 审核提交后通知订单所属业务员；无有效员工档案时不影响订单审核。 */
+    private void notifyOrderApproved(String orderId, String orderNo) {
+        List<String> employeeIds = jdbcTemplate.queryForList("""
+                SELECT e.employee_id
+                FROM sales_order so
+                JOIN base_employee e ON e.employee_code = so.salesman_code AND e.status = 'NORMAL'
+                WHERE so.order_id = ?
+                """, String.class, orderId);
+        if (employeeIds.isEmpty()) return;
+        salesAppNotifications.notifyAfterCommit(employeeIds.get(0), "ORDER", "订单审核通过",
+                "订单 " + orderNo + " 已审核通过", "ORDER", orderId);
     }
+
+    // ============ 销售订单 · 审批红线（PRD-28 卡片6）============
+    // 低价红线统一在 SalesOrderUpdateService/SalesOrderCreateService（PC 与 APP 共用），
+    // 控制器只保留审核阶段的超信用红线。
 
     /**
      * 超信用红线：审核时按客户汇总当前应收未收（{@code fin_ar.unreceived_amount}，
@@ -632,127 +471,25 @@ public class OrderController {
      * 订单审核本身不生成应收，故本单未收金额必须计入审核后的额度占用。
      */
     private void requireOverCreditApproval(String orderId, String orderNo, Map<String, Object> req) {
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList("""
-                SELECT so.customer AS customer, so.unpaid_amount AS unpaid_amount,
-                       c.credit_limit AS credit_limit,
-                       (SELECT COALESCE(SUM(a.unreceived_amount), 0) FROM fin_ar a
-                          WHERE a.customer = so.customer) AS ar_outstanding
-                FROM sales_order so
-                LEFT JOIN base_customer c ON c.customer_name = so.customer
-                WHERE so.order_id = ?
-                """, orderId);
-        if (rows.isEmpty()) return;
-        Map<String, Object> row = rows.get(0);
-        BigDecimal creditLimit = toBd(pickCS(row, "credit_limit"));
-        if (creditLimit.compareTo(BigDecimal.ZERO) <= 0) return;
-        BigDecimal outstanding = toBd(pickCS(row, "ar_outstanding"));
-        BigDecimal unpaid = toBd(pickCS(row, "unpaid_amount"));
-        BigDecimal after = outstanding.add(unpaid);
-        if (after.compareTo(creditLimit) <= 0) return;
-        String customer = str(pickCS(row, "customer"));
-        String reason = "客户「" + (customer.isBlank() ? "未指定" : customer) + "」审核后应收未收 "
-                + plain(after) + " 超过信用额度 " + plain(creditLimit)
-                + "（当前未收 " + plain(outstanding) + "＋本单 " + plain(unpaid) + "）";
-        approvalService.requireApproval(
-                com.erp.common.security.approval.ApprovalType.OVER_CREDIT,
-                "sales.order", orderNo, reason,
-                str(req.get("approverAccount")), str(req.get("approverPassword")));
+        salesOrderCreateService.requireOverCreditApprovalForOrder(orderId, orderNo, req);
     }
 
     // ============ 销售订单 · 库存校验与锁定辅助 ============
 
-    /**
-     * 校验前端提交的明细（驼峰 key）可用库存是否足够，不足返回提示文案，足够返回 {@code null}。
-     * <p>口径：可用库存 = 实物 − 锁定 − 冻结；比较的是业务单位 {@code qty}，与出库审核扣减的口径一致。
-     * 销售属性为赠品/样品/兑换/陈列的行同样计入需求量。
-     */
-    private String checkStockOfPayload(String warehouse, List<Map<String, Object>> details) {
-        return checkStockByNeed(warehouse, needOfPayload(details), goodsNamesOfPayload(details));
-    }
-
-    /** 前端提交的明细按商品汇总数量（同商品多行——正常品 + 赠品——合并）。 */
-    private Map<String, BigDecimal> needOfPayload(List<Map<String, Object>> details) {
-        Map<String, BigDecimal> need = new LinkedHashMap<>();
-        for (Map<String, Object> d : details) {
-            String code = str(d.get("goodsCode")).trim();
-            if (code.isEmpty()) continue;
-            need.merge(code, toBd(d.get("qty")), BigDecimal::add);
-        }
-        return need;
-    }
-
-    /** 前端提交的明细的商品编号 → 名称，仅用于拼提示文案。 */
-    private Map<String, String> goodsNamesOfPayload(List<Map<String, Object>> details) {
-        Map<String, String> names = new HashMap<>();
-        for (Map<String, Object> d : details) {
-            String code = str(d.get("goodsCode")).trim();
-            if (code.isEmpty()) continue;
-            names.putIfAbsent(code, str(d.get("goodsName")));
-        }
-        return names;
-    }
-
-    /**
-     * 逐商品比对可用库存，返回第一条不足的提示。
-     * <p>仓库为空时无法定位库存行，跳过校验（历史接口允许不传仓库，硬拦会打断既有流程）。
-     */
-    private String checkStockByNeed(String warehouse, Map<String, BigDecimal> need, Map<String, String> names) {
-        if (warehouse == null || warehouse.isBlank() || need.isEmpty()) return null;
-        for (Map.Entry<String, BigDecimal> e : need.entrySet()) {
-            BigDecimal want = e.getValue();
-            if (want == null || want.signum() <= 0) continue;
-            BigDecimal available = inventoryCostService.getAvailableQty(e.getKey(), warehouse);
-            if (available.compareTo(want) < 0) {
-                String nm = names == null ? "" : str(names.get(e.getKey()));
-                return "商品【" + e.getKey() + (nm.isBlank() ? "" : " " + nm) + "】库存不足：本单需 "
-                        + plain(want) + "，" + warehouse + " 可用 " + plain(available);
-            }
-        }
-        return null;
-    }
+    // 前端提交明细的可用库存校验（checkStockOfPayload / checkStockByNeed / needOfPayload /
+    // goodsNamesOfPayload / checkStockAllowingOwnLock / lockOrderNeed）已随改单逻辑迁入
+    // SalesOrderUpdateService（PC 与 APP 共用），这里只保留审核/删除/反审核仍需要的辅助。
 
     /** 订单明细按商品汇总数量（业务单位）。 */
     private Map<String, BigDecimal> needOfOrder(String realOrderId) {
         Map<String, BigDecimal> need = new LinkedHashMap<>();
         for (Map<String, Object> r : jdbcTemplate.queryForList(
-                "SELECT goods_code, qty FROM sales_order_detail WHERE order_id = ?", realOrderId)) {
+                "SELECT goods_code, qty, base_qty, convert_qty FROM sales_order_detail WHERE order_id = ?", realOrderId)) {
             String code = str(pickCS(r, "goods_code")).trim();
             if (code.isEmpty()) continue;
-            need.merge(code, toBd(pickCS(r, "qty")), BigDecimal::add);
+            need.merge(code, SalesOrderCreateService.baseQty(r), BigDecimal::add);
         }
         return need;
-    }
-
-    /**
-     * 编辑订单时的库存校验：{@code 新数量 ≤ 可用 + 本单已占用}。
-     *
-     * <p>订单创建时就把数量锁进了 {@code locked_qty}，可用库存已经扣掉了自己，
-     * 直接用「新数量 ≤ 可用」判断，一张原封不动重存的单也会报库存不足。
-     *
-     * <p>本单已占用取 {@code min(旧数量, 当前锁定量)} —— 与
-     * {@code InventoryCostService.releaseLock} 的向下夹取口径一致，
-     * 保证「先整体释放旧占用、再整体锁定新数量」的第二步一定锁得回来
-     * （历史未锁订单的 min 本来就小，不会给出锁不回来的额度）。
-     */
-    private String checkStockAllowingOwnLock(String warehouse, Map<String, BigDecimal> newNeed,
-                                             Map<String, BigDecimal> oldNeed, Map<String, String> names) {
-        if (warehouse == null || warehouse.isBlank() || newNeed.isEmpty()) return null;
-        for (Map.Entry<String, BigDecimal> e : newNeed.entrySet()) {
-            BigDecimal want = e.getValue();
-            if (want == null || want.signum() <= 0) continue;
-            String code = e.getKey();
-            BigDecimal available = inventoryCostService.getAvailableQty(code, warehouse);
-            BigDecimal own = oldNeed.getOrDefault(code, BigDecimal.ZERO)
-                    .min(inventoryCostService.getLockedQty(code, warehouse));
-            BigDecimal allowed = available.add(own);
-            if (allowed.compareTo(want) < 0) {
-                String nm = names == null ? "" : str(names.get(code));
-                return "商品【" + code + (nm.isBlank() ? "" : " " + nm) + "】库存不足：本单需 "
-                        + plain(want) + "，" + warehouse + " 可用 " + plain(allowed)
-                        + "（含本单已占用 " + plain(own) + "）";
-            }
-        }
-        return null;
     }
 
     /**
@@ -794,7 +531,9 @@ public class OrderController {
     private Map<String, BigDecimal> remainingLockOf(String realOrderId, String orderNo) {
         Map<String, BigDecimal> remaining = needOfOrder(realOrderId);
         for (Map<String, Object> r : jdbcTemplate.queryForList("""
-                SELECT d.goods_code AS goods_code, COALESCE(SUM(d.qty), 0) AS out_qty
+                SELECT d.goods_code AS goods_code,
+                       COALESCE(SUM(CASE WHEN COALESCE(d.small_unit_qty, 0) > 0
+                                         THEN d.small_unit_qty ELSE d.qty END), 0) AS out_qty
                 FROM sales_outbound_detail d
                 JOIN sales_outbound o ON o.outbound_id = d.outbound_id
                 WHERE o.source_order = ? AND o.status = 'APPROVED'
@@ -818,92 +557,26 @@ public class OrderController {
     }
 
     /**
-     * 批量锁定库存（生成/编辑订单时占用）；仓库为空时整体跳过。
-     *
-     * @return 实际锁定的商品 → 数量；仓库为空时为空 Map
-     */
-    private Map<String, BigDecimal> lockOrderNeed(String warehouse, Map<String, BigDecimal> qtyByGoods) {
-        Map<String, BigDecimal> locked = new LinkedHashMap<>();
-        if (warehouse == null || warehouse.isBlank()) return locked;
-        for (Map.Entry<String, BigDecimal> e : qtyByGoods.entrySet()) {
-            if (e.getValue() == null || e.getValue().signum() <= 0) continue;
-            inventoryCostService.lockStock(e.getKey(), warehouse, e.getValue());
-            locked.put(e.getKey(), e.getValue());
-        }
-        return locked;
-    }
-
-    /**
      * 释放一张销售出库单占用的批次库存（订单反审核连带删除出库单时调用）。
      * <p>批次仓库取出库单明细自己的 warehouse —— 出库单可能与订单不同仓。
      */
     private void releaseBatchLocksOfOutbound(String outboundId) {
         for (Map<String, Object> d : jdbcTemplate.queryForList(
-                "SELECT goods_code, warehouse, batch_no, qty FROM sales_outbound_detail WHERE outbound_id = ?",
+                "SELECT goods_code, warehouse, batch_no, " +
+                        "CASE WHEN COALESCE(small_unit_qty, 0) > 0 THEN small_unit_qty ELSE qty END AS lock_qty " +
+                        "FROM sales_outbound_detail WHERE outbound_id = ?",
                 outboundId)) {
             inventoryCostService.releaseBatchLock(
                     str(pickCS(d, "goods_code")),
                     str(pickCS(d, "warehouse")),
                     str(pickCS(d, "batch_no")),
-                    toBd(pickCS(d, "qty")));
+                    toBd(pickCS(d, "lock_qty")));
         }
     }
 
-    // ============ 操作日志：改前/改后快照（PRD-31） ============
-
-    /**
-     * 订单主表改前快照（key 与 {@link com.erp.system.KeyFields} 主表字段对齐，snake_case）。
-     * table 取 sales_order / purchase_order（内部常量，无注入风险）。
-     */
-    private Map<String, Object> orderHeadForLog(String table, String orderId) {
-        boolean sales = "sales_order".equals(table);
-        String sql = sales
-                ? "SELECT order_no, customer, salesman, warehouse, bill_date, amount, paid_amount, " +
-                  "unpaid_amount, outbound_status, sign_status, status FROM sales_order WHERE order_id = ?"
-                : "SELECT order_no, supplier_name, buyer, warehouse, bill_date, amount, paid_amount, " +
-                  "unpaid_amount, inbound_status, payment_status, status FROM purchase_order WHERE order_id = ?";
-        Map<String, Object> snap = new LinkedHashMap<>();
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList(sql, orderId);
-        if (rows.isEmpty()) return snap;
-        Map<String, Object> r = rows.get(0);
-        String[] cols = sales
-                ? new String[]{"order_no", "customer", "salesman", "warehouse", "bill_date", "amount",
-                        "paid_amount", "unpaid_amount", "outbound_status", "sign_status", "status"}
-                : new String[]{"order_no", "supplier_name", "buyer", "warehouse", "bill_date", "amount",
-                        "paid_amount", "unpaid_amount", "inbound_status", "payment_status", "status"};
-        for (String c : cols) snap.put(c, pickCS(r, c));
-        return snap;
-    }
-
-    /**
-     * 订单明细改前快照。<b>不放 detail_id</b>——编辑会整单 DELETE+重建明细，detail_id 必变，
-     * 放进去会导致每行都被识别成"删除旧行+新增新行"；改由日志服务按 goods_code 配对识别同一行。
-     */
-    private List<Map<String, Object>> orderLinesForLog(String table, String orderId) {
-        List<Map<String, Object>> out = new ArrayList<>();
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList(
-                "SELECT goods_code, goods_name, unit_name, qty, price, tax_rate, amount FROM "
-                        + table + " WHERE order_id = ? ORDER BY detail_id", orderId);
-        for (Map<String, Object> r : rows) {
-            Map<String, Object> m = new LinkedHashMap<>();
-            for (String c : new String[]{"goods_code", "goods_name", "unit_name", "qty", "price", "tax_rate", "amount"}) {
-                m.put(c, pickCS(r, c));
-            }
-            out.add(m);
-        }
-        return out;
-    }
-
-    /** 订单状态码 → 中文（供日志改前改后可读性）。 */
-    private static String salesStatusText(String code) {
-        return switch (code) {
-            case "PENDING" -> "待审核";
-            case "AUDITED", "APPROVED" -> "已审核";
-            case "CLOSED" -> "已关闭";
-            case "CANCELLED" -> "已作废";
-            default -> code;
-        };
-    }
+    // ============ 操作日志（PRD-31） ============
+    // 改单/关单的改前改后快照（orderHeadForLog / orderLinesForLog / salesStatusText）已迁入
+    // SalesOrderUpdateService；控制器保留的日志写入见各状态流转方法内的 opLog 调用。
 
     /** 去掉 DECIMAL(18,2) 带来的多余小数尾巴，让提示文案里的数量好读。 */
     private static String plain(BigDecimal v) {

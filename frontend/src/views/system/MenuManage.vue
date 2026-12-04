@@ -14,6 +14,7 @@ const APP_TABS = [
   { value: 'ERP', label: 'ERP 端' },
   { value: 'WMS_PDA', label: '仓储 PDA' },
   { value: 'DRIVER', label: '司机端' },
+  { value: 'SALES_APP', label: '业务员端' },
 ]
 const TYPE_LABELS = { DIR: '目录', PAGE: '页面', GROUP: '分组' }
 
